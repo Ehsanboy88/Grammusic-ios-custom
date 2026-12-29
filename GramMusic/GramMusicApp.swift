@@ -107,7 +107,7 @@ struct GramMusicApp: App {
         // downloaded music offline. Returns [] when there's nothing, and the engine then loops the
         // queue it already has.
         engine.autoplayProvider = { seed, exclude in
-            if seed.isBotTrack {
+            if seed?.isBotTrack == true || (seed == nil && botSyncService.isConnected) {
                 return botSyncService.autoplayCandidates(excluding: exclude)
             }
             return telegramService.autoplayCandidates(seed: seed, excluding: exclude)
