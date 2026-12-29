@@ -1,6 +1,6 @@
 name: GramMusic
 options:
-  bundleIdPrefix: com.grammusic
+  bundleIdPrefix: com.ehsanboy88.grammusic
   deploymentTarget:
     iOS: "17.0"
   createIntermediateGroups: true
@@ -15,20 +15,13 @@ settings:
     SWIFT_VERSION: "5.0"
     MARKETING_VERSION: "1.1.0"
     CURRENT_PROJECT_VERSION: "1"
-    DEVELOPMENT_TEAM: N5H5JFAU3Q   # baked in so `xcodegen generate` keeps signing
-    # Check actor isolation and sendability throughout the app, including task-group closures.
     SWIFT_STRICT_CONCURRENCY: complete
 
 packages:
   # TDLibKit (Swiftgram) — native Swift wrapper over Telegram's TDLib.
-  # Resolves a large (~300 MB) xcframework on first open. See README.
   TDLibKit:
     url: https://github.com/Swiftgram/TDLibKit
     exactVersion: "1.5.2-tdlib-1.8.64-e0943d06"
-
-  Firebase:
-    url: https://github.com/firebase/firebase-ios-sdk
-    exactVersion: "10.29.0"
 
 targets:
   GramMusic:
@@ -40,37 +33,20 @@ targets:
           # Never ship a TDLib session: it contains live account auth keys.
           - "ReviewerSession.bundle"
           - "ReviewerSession.bundle/**"
-    preBuildScripts:
-      - name: SwiftLint
-        basedOnDependencyAnalysis: false
-        script: |
-          if which swiftlint >/dev/null; then
-            swiftlint
-          elif [ -f /opt/homebrew/bin/swiftlint ]; then
-            /opt/homebrew/bin/swiftlint
-          elif [ -f /usr/local/bin/swiftlint ]; then
-            /usr/local/bin/swiftlint
-          fi
     configFiles:
       Debug: Config/Secrets.xcconfig
       Release: Config/Secrets.xcconfig
     settings:
       base:
         INFOPLIST_FILE: GramMusic/Info.plist
-        PRODUCT_BUNDLE_IDENTIFIER: com.grammusic.player
-        TARGETED_DEVICE_FAMILY: "1"        # iPhone only
+        PRODUCT_BUNDLE_IDENTIFIER: com.ehsanboy88.grammusic.player
+        TARGETED_DEVICE_FAMILY: "1" # iPhone only
         GENERATE_INFOPLIST_FILE: NO
         ENABLE_PREVIEWS: YES
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CODE_SIGN_ENTITLEMENTS: GramMusic/GramMusic.entitlements
-        # Telegram credentials are injected from Config/Secrets.xcconfig and
-        # surfaced into Info.plist as TelegramApiId / TelegramApiHash.
     dependencies:
       - package: TDLibKit
-      - package: Firebase
-        product: FirebaseAnalytics
-      - package: Firebase
-        product: FirebaseCrashlytics
       - target: GramMusicWidgets
 
   GramMusicWidgets:
@@ -83,8 +59,7 @@ targets:
     settings:
       base:
         INFOPLIST_FILE: GramMusicWidgets/Info.plist
-        PRODUCT_BUNDLE_IDENTIFIER: com.grammusic.player.widgets
-        DEVELOPMENT_TEAM: N5H5JFAU3Q
+        PRODUCT_BUNDLE_IDENTIFIER: com.ehsanboy88.grammusic.player.widgets
         CODE_SIGN_ENTITLEMENTS: GramMusicWidgets/GramMusicWidgets.entitlements
         GENERATE_INFOPLIST_FILE: NO
 
@@ -98,7 +73,7 @@ targets:
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
-        PRODUCT_BUNDLE_IDENTIFIER: com.grammusic.tests
+        PRODUCT_BUNDLE_IDENTIFIER: com.ehsanboy88.grammusic.tests
 
   GramMusicUITests:
     type: bundle.ui-testing
@@ -110,9 +85,8 @@ targets:
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
-        PRODUCT_BUNDLE_IDENTIFIER: com.grammusic.uitests
+        PRODUCT_BUNDLE_IDENTIFIER: com.ehsanboy88.grammusic.uitests
         TEST_TARGET_NAME: GramMusic
-
 
 schemes:
   GramMusic:
@@ -124,5 +98,3 @@ schemes:
       targets:
         - GramMusicTests
         - GramMusicUITests
-
-

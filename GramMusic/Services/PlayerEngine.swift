@@ -159,13 +159,7 @@ final class PlayerEngine {
     /// Start a load, cancelling whatever load was already in flight. Every call site that used to
     /// spawn a bare `Task { await loadCurrent(...) }` goes through here.
     private func beginLoad(_ work: @escaping @MainActor () async -> Void) {
-        // Any deliberate load supersedes the position restored from the last session.
-        //
-        // `pendingResumeTime` was only ever consumed by `resume()` and cleared by `stop()`, so it
-        // stayed armed after a cold launch however much you played. Tap a different song (starts at
-        // 0:00, correctly), pause it, press play — and `resume()` found the marker still set and
-        // reloaded that track at the position of a track from the *previous* session. Clearing it
-        // here covers every entry point, since every load goes through this one.
+        cancelMixtraxTransition()
         pendingResumeTime = nil
         loadCurrentTask?.cancel()
         loadCurrentTask = Task { @MainActor in await work() }
@@ -175,7 +169,63 @@ final class PlayerEngine {
     /// track / Play / Shuffle). The shell observes this to auto-present Now Playing.
     private(set) var playSessionToken = 0
 
-    private let player = AVPlayer()
+    // MARK: - MIXTRAX Seamless Crossfade Engine
+    enum MixtraxLength: Int, CaseIterable, Identifiable {
+        case full = 0
+        case ninety = 90
+        case sixty = 60
+
+        var id: Int { rawValue }
+        var label: String {
+            switch self {
+            case .full: "Full"
+            case .ninety: "90s Mix"
+            case .sixty: "60s Mix"
+            }
+        }
+    }
+
+    private static let mixtraxEnabledKey = "n_mixtrax_enabled"
+    private static let mixtraxFadeKey = "n_mixtrax_fade"
+    private static let mixtraxLengthKey = "n_mixtrax_length"
+    private static let mixtraxSkipIntroKey = "n_mixtrax_skipIntro"
+
+    var isMixtraxEnabled: Bool = UserDefaults.standard.bool(forKey: mixtraxEnabledKey) {
+        didSet {
+            UserDefaults.standard.set(isMixtraxEnabled, forKey: Self.mixtraxEnabledKey)
+            if !isMixtraxEnabled {
+                cancelMixtraxTransition()
+                clearMixtraxPrefetch()
+                mixtraxSecondsToMix = nil
+            } else {
+                prefetchNextForMixtrax()
+            }
+        }
+    }
+    var mixtraxCrossfadeSeconds: Double = {
+        let saved = UserDefaults.standard.double(forKey: mixtraxFadeKey)
+        return saved > 0 ? saved : 8
+    }() {
+        didSet { UserDefaults.standard.set(mixtraxCrossfadeSeconds, forKey: Self.mixtraxFadeKey) }
+    }
+    var mixtraxLength: MixtraxLength = MixtraxLength(rawValue: UserDefaults.standard.integer(forKey: mixtraxLengthKey)) ?? .full {
+        didSet { UserDefaults.standard.set(mixtraxLength.rawValue, forKey: Self.mixtraxLengthKey) }
+    }
+    var mixtraxSkipIntro: Bool = UserDefaults.standard.object(forKey: mixtraxSkipIntroKey) as? Bool ?? true {
+        didSet { UserDefaults.standard.set(mixtraxSkipIntro, forKey: Self.mixtraxSkipIntroKey) }
+    }
+    private(set) var isMixtraxCrossfading = false
+    private(set) var mixtraxProgress: Double = 0
+    private(set) var mixtraxIncomingTrack: AudioTrack?
+    private(set) var mixtraxSecondsToMix: Double?
+
+    @ObservationIgnored nonisolated(unsafe) private var player = AVPlayer()
+    @ObservationIgnored nonisolated(unsafe) private var deckB = AVPlayer()
+    @ObservationIgnored nonisolated(unsafe) private var mixtraxCrossfadeTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var mixtraxPrefetchTask: Task<Void, Never>?
+    private var mixtraxPrefetchedTrackId: String?
+    private var mixtraxPrefetchedItem: AVPlayerItem?
+    private var mixtraxSegmentStart: Double = 0
     private let fileProvider: FileProvider
     private let itemProvider: ItemProvider?
     private let artworkProvider: ArtworkProvider?
@@ -334,6 +384,10 @@ final class PlayerEngine {
         persistTask?.cancel()
         loadCurrentTask?.cancel()
         progressiveShuffleTask?.cancel()
+        mixtraxCrossfadeTask?.cancel()
+        mixtraxPrefetchTask?.cancel()
+        deckB.pause()
+        deckB.replaceCurrentItem(with: nil)
     }
 
     // MARK: - Equalizer Control
@@ -476,6 +530,10 @@ final class PlayerEngine {
     /// Stop playback entirely and clear the queue (dismisses the mini-player).
     func stop() {
         cancelProgressiveShuffle()
+        cancelMixtraxTransition()
+        clearMixtraxPrefetch()
+        mixtraxSecondsToMix = nil
+        mixtraxSegmentStart = 0
         loadToken = UUID()
         loadCurrentTask?.cancel()
         loadCurrentTask = nil
@@ -674,6 +732,10 @@ final class PlayerEngine {
         activateAudioSession()
         player.play()
         if playbackRate != 1.0 { player.rate = playbackRate }
+        if isMixtraxCrossfading {
+            deckB.play()
+            if playbackRate != 1.0 { deckB.rate = playbackRate }
+        }
         isPlaying = true
         startLevelPump()
         startStallWatchdog()
@@ -682,6 +744,7 @@ final class PlayerEngine {
 
     func pause() {
         player.pause()
+        if isMixtraxCrossfading { deckB.pause() }
         isPlaying = false
         stopLevelPump()
         stopStallWatchdog()
@@ -913,6 +976,7 @@ final class PlayerEngine {
     }
 
     func seek(to seconds: Double) {
+        cancelMixtraxTransition()
         let time = CMTime(seconds: seconds, preferredTimescale: 600)
         isSeeking = true
         player.seek(to: time) { [weak self] _ in
@@ -1022,24 +1086,23 @@ final class PlayerEngine {
             preloadUpcomingArtwork()
 
             await replaceItem(item, token: token)
-            guard loadToken == token, !Task.isCancelled else { return }   // installing suspended; re-check
-            duration = Double(track.duration)
-            // Actually move the playhead. Assigning `currentTime` alone only updated the label,
-            // so a restored position was displayed but audio still began at 0:00.
-            if seekTo > 0 {
-                await player.seek(to: CMTime(seconds: seekTo, preferredTimescale: 600))
-                guard loadToken == token else { return }
-            }
-            currentTime = seekTo
-            bufferedTime = 0
-            if autoPlay {
-                resume()
-                // NOTE: deliberately *not* calling `onTrackStarted` here. It fires from
-                // `recordPlayIfListened()` once the track has actually been listened to, so
-                // skipping through a queue doesn't pollute history or inflate play counts.
-            } else {
-                updateNowPlaying()
-            }
+        guard loadToken == token, !Task.isCancelled else { return }   // installing suspended; re-check
+        duration = Double(track.duration)
+        let effectiveSeek = seekTo > 0 ? seekTo : (isMixtraxEnabled ? mixtraxRecommendedStart(for: track) : 0)
+        mixtraxSegmentStart = effectiveSeek
+        clearMixtraxPrefetch()
+        if effectiveSeek > 0 {
+            await player.seek(to: CMTime(seconds: effectiveSeek, preferredTimescale: 600))
+            guard loadToken == token else { return }
+        }
+        currentTime = effectiveSeek
+        bufferedTime = 0
+        if autoPlay {
+            resume()
+            if isMixtraxEnabled { prefetchNextForMixtrax() }
+        } else {
+            updateNowPlaying()
+        }
             persistState()
         } catch is CancellationError {
             // Task cancelled when user skipped to another track
@@ -1413,6 +1476,10 @@ final class PlayerEngine {
     // MARK: - Time observation
 
     private func observeTime() {
+        if let timeObserver {
+            player.removeTimeObserver(timeObserver)
+            self.timeObserver = nil
+        }
         let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             Task { @MainActor in
@@ -1428,7 +1495,313 @@ final class PlayerEngine {
                 if self.isPlaying {
                     self.noteProgress()   // audio is moving → the stall watchdog stays quiet
                     self.persistState(throttlePosition: true)
+                    self.evaluateMixtraxTick(currentTime: self.currentTime, duration: self.duration)
                 }
+            }
+        }
+    }
+
+    // MARK: - MIXTRAX Non-Stop Seamless Mixing
+
+    /// Start non-stop MIXTRAX mode with the given tracks (typically from the selected channels).
+    func startMixtrax(tracks: [AudioTrack], context: String? = nil, shuffle: Bool = true) {
+        guard !tracks.isEmpty else { return }
+        cancelMixtraxTransition()
+        clearMixtraxPrefetch()
+        isMixtraxEnabled = true
+        if repeatMode == .off && tracks.count > 1 { repeatMode = .all }
+        play(tracks: tracks, startAt: 0, context: context, randomizeFirst: shuffle)
+    }
+
+    /// The next track index for non-stop MIXTRAX playback (wraps around the queue).
+    var mixtraxNextIndex: Int? {
+        guard entries.count > 1 else { return nil }
+        if let target = skipTarget(forward: true) { return target }
+        return entries.indices.first { $0 != currentIndex && isUnavailableOffline?(entries[$0].track) != true }
+    }
+
+    var mixtraxNextTrack: AudioTrack? {
+        guard let idx = mixtraxNextIndex, entries.indices.contains(idx) else { return nil }
+        return entries[idx].track
+    }
+
+    /// Immediately crossfade smoothly into the next track (2.5s equal-power DJ blend).
+    func mixNow() {
+        guard !isMixtraxCrossfading, mixtraxNextIndex != nil else {
+            next()
+            return
+        }
+        startMixtraxCrossfade(fadeDuration: 2.5)
+    }
+
+    private func mixtraxRecommendedStart(for track: AudioTrack) -> Double {
+        let len = Double(track.duration)
+        guard len > 25 else { return 0 }
+        switch mixtraxLength {
+        case .full:
+            guard mixtraxSkipIntro, len > 45 else { return 0 }
+            return min(3.0, len * 0.03)
+        case .ninety, .sixty:
+            let window = Double(mixtraxLength.rawValue)
+            let fade = mixtraxCrossfadeSeconds
+            guard len > window + fade + 12 else { return mixtraxSkipIntro ? min(3.0, len * 0.03) : 0 }
+            let target = min(18.0, max(8.0, len * 0.14))
+            return min(target, max(0, len - window - fade - 2))
+        }
+    }
+
+    private func mixtraxTriggerTime(duration: Double) -> Double? {
+        guard duration.isFinite, duration > 12 else { return nil }
+        let fade = min(mixtraxCrossfadeSeconds, max(2.0, duration * 0.35))
+        let tailTrim = (mixtraxSkipIntro && duration > 55) ? 4.0 : 0.5
+        let fullTrigger = max(mixtraxSegmentStart + 4.0, duration - fade - tailTrim)
+        switch mixtraxLength {
+        case .full:
+            return fullTrigger
+        case .ninety, .sixty:
+            let windowTrigger = mixtraxSegmentStart + Double(mixtraxLength.rawValue)
+            return min(windowTrigger, fullTrigger)
+        }
+    }
+
+    private func evaluateMixtraxTick(currentTime: Double, duration: Double) {
+        guard isMixtraxEnabled, !isMixtraxCrossfading, repeatMode != .one else {
+            if !isMixtraxCrossfading && !isMixtraxEnabled { mixtraxSecondsToMix = nil }
+            return
+        }
+        guard mixtraxNextIndex != nil, let trigger = mixtraxTriggerTime(duration: duration) else {
+            mixtraxSecondsToMix = nil
+            return
+        }
+        let remaining = trigger - currentTime
+        mixtraxSecondsToMix = max(0, remaining)
+        if remaining <= 22 { prefetchNextForMixtrax() }
+        if remaining <= 0.15 {
+            startMixtraxCrossfade(fadeDuration: mixtraxCrossfadeSeconds)
+        }
+    }
+
+    private func clearMixtraxPrefetch() {
+        mixtraxPrefetchTask?.cancel()
+        mixtraxPrefetchTask = nil
+        mixtraxPrefetchedTrackId = nil
+        mixtraxPrefetchedItem = nil
+    }
+
+    private func prefetchNextForMixtrax() {
+        guard isMixtraxEnabled, let nextTrack = mixtraxNextTrack else { return }
+        if mixtraxPrefetchedTrackId == nextTrack.remoteUniqueId, mixtraxPrefetchedItem != nil { return }
+        if mixtraxPrefetchTask != nil, mixtraxPrefetchedTrackId == nextTrack.remoteUniqueId { return }
+        clearMixtraxPrefetch()
+        mixtraxPrefetchedTrackId = nextTrack.remoteUniqueId
+        mixtraxPrefetchTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let item: AVPlayerItem
+                if let itemProvider = self.itemProvider {
+                    item = try await itemProvider(nextTrack)
+                } else {
+                    item = AVPlayerItem(url: try await self.fileProvider(nextTrack))
+                }
+                guard !Task.isCancelled, self.mixtraxPrefetchedTrackId == nextTrack.remoteUniqueId else { return }
+                self.mixtraxPrefetchedItem = item
+            } catch {
+                if self.mixtraxPrefetchedTrackId == nextTrack.remoteUniqueId {
+                    self.mixtraxPrefetchedTrackId = nil
+                }
+            }
+        }
+    }
+
+    private func cancelMixtraxTransition() {
+        mixtraxCrossfadeTask?.cancel()
+        mixtraxCrossfadeTask = nil
+        if isMixtraxCrossfading {
+            deckB.pause()
+            deckB.replaceCurrentItem(with: nil)
+            deckB.volume = 0
+            player.volume = 1.0
+            isMixtraxCrossfading = false
+            mixtraxProgress = 0
+            mixtraxIncomingTrack = nil
+        }
+    }
+
+    private func startMixtraxCrossfade(fadeDuration: Double) {
+        guard !isMixtraxCrossfading, let targetIdx = mixtraxNextIndex, entries.indices.contains(targetIdx) else { return }
+        let nextTrack = entries[targetIdx].track
+        let token = loadToken
+        isMixtraxCrossfading = true
+        mixtraxProgress = 0
+        mixtraxIncomingTrack = nextTrack
+        mixtraxSecondsToMix = 0
+
+        mixtraxCrossfadeTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let incomingItem: AVPlayerItem
+                if self.mixtraxPrefetchedTrackId == nextTrack.remoteUniqueId, let cached = self.mixtraxPrefetchedItem {
+                    incomingItem = cached
+                    self.mixtraxPrefetchedItem = nil
+                    self.mixtraxPrefetchedTrackId = nil
+                } else if let itemProvider = self.itemProvider {
+                    incomingItem = try await itemProvider(nextTrack)
+                } else {
+                    incomingItem = AVPlayerItem(url: try await self.fileProvider(nextTrack))
+                }
+                guard !Task.isCancelled, self.loadToken == token else {
+                    self.cancelMixtraxTransition()
+                    return
+                }
+                incomingItem.audioTimePitchAlgorithm = .timeDomain
+                let newTap = AudioLevelTap()
+                await newTap.install(on: incomingItem, eqEnabled: self.isEqualizerEnabled, gains: self.equalizerGains)
+                guard !Task.isCancelled, self.loadToken == token else {
+                    self.cancelMixtraxTransition()
+                    return
+                }
+
+                self.deckB.replaceCurrentItem(with: incomingItem)
+                self.deckB.volume = 0
+                let cueStart = self.mixtraxRecommendedStart(for: nextTrack)
+                if cueStart > 0 {
+                    await self.deckB.seek(to: CMTime(seconds: cueStart, preferredTimescale: 600))
+                    guard !Task.isCancelled, self.loadToken == token else {
+                        self.cancelMixtraxTransition()
+                        return
+                    }
+                }
+                self.activateAudioSession()
+                self.deckB.play()
+                if self.playbackRate != 1.0 { self.deckB.rate = self.playbackRate }
+
+                let steps = max(20, Int(fadeDuration / 0.05))
+                let stepMs = 50
+                for step in 1...steps {
+                    try await Task.sleep(for: .milliseconds(stepMs))
+                    guard !Task.isCancelled, self.loadToken == token else {
+                        self.cancelMixtraxTransition()
+                        return
+                    }
+                    // Wait cleanly if user paused mid-fade.
+                    while !self.isPlaying && !Task.isCancelled {
+                        try await Task.sleep(for: .milliseconds(100))
+                    }
+                    let p = Double(step) / Double(steps)
+                    let angle = p * (.pi / 2.0)
+                    // Equal-power curve keeps perceived loudness steady throughout the blend.
+                    self.player.volume = Float(cos(angle))
+                    self.deckB.volume = Float(sin(angle))
+                    self.mixtraxProgress = p
+                }
+
+                // Zero-glitch deck promotion: incoming Deck B becomes the primary player.
+                if let observer = self.timeObserver {
+                    self.player.removeTimeObserver(observer)
+                    self.timeObserver = nil
+                }
+                let outgoing = self.player
+                self.player = self.deckB
+                self.deckB = outgoing
+                self.player.volume = 1.0
+                self.deckB.pause()
+                self.deckB.replaceCurrentItem(with: nil)
+                self.deckB.volume = 0
+
+                if let endObserver = self.endObserver { NotificationCenter.default.removeObserver(endObserver) }
+                if let stallObserver = self.stallObserver { NotificationCenter.default.removeObserver(stallObserver) }
+                self.statusObserver?.invalidate()
+                self.bufferEmptyObserver?.invalidate()
+                self.likelyToKeepUpObserver?.invalidate()
+
+                let newToken = UUID()
+                self.loadToken = newToken
+                self.levelTap = newTap
+                self.currentIndex = targetIdx
+                self.hasCountedPlay = false
+                self.mixtraxSegmentStart = cueStart
+                self.currentTime = cueStart
+                let itemDur = incomingItem.duration.seconds
+                self.duration = (itemDur.isFinite && itemDur > 0) ? itemDur : Double(nextTrack.duration)
+                self.bufferedTime = 0
+                self.isMixtraxCrossfading = false
+                self.mixtraxProgress = 0
+                self.mixtraxIncomingTrack = nil
+                self.mixtraxCrossfadeTask = nil
+
+                self.wireObservers(for: incomingItem, token: newToken)
+                self.observeTime()
+                self.publishDownloadPlan()
+                self.fetchArtworkIfNeeded(for: nextTrack)
+                self.preloadUpcomingArtwork()
+                self.updateNowPlaying()
+                self.persistState()
+                if self.isMixtraxEnabled { self.prefetchNextForMixtrax() }
+            } catch is CancellationError {
+                self.cancelMixtraxTransition()
+            } catch {
+                self.cancelMixtraxTransition()
+                if !Task.isCancelled { self.next() }
+            }
+        }
+    }
+
+    private func wireObservers(for item: AVPlayerItem, token: UUID) {
+        statusObserver = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            Task { @MainActor in
+                guard let self, self.player.currentItem === item, self.loadToken == token else { return }
+                if item.status == .failed {
+                    self.recoverCurrentItem(
+                        reason: "item failed",
+                        message: item.error?.localizedDescription ?? "Playback failed."
+                    )
+                }
+            }
+        }
+        bufferEmptyObserver = item.observe(\.isPlaybackBufferEmpty, options: [.new]) { [weak self] item, _ in
+            Task { @MainActor in
+                guard let self, self.player.currentItem === item, self.loadToken == token else { return }
+                if item.isPlaybackBufferEmpty && self.isPlaying {
+                    self.loadingTask?.cancel()
+                    self.loadingTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 200_000_000)
+                        guard !Task.isCancelled, self.player.currentItem === item, item.isPlaybackBufferEmpty else { return }
+                        self.isLoading = true
+                    }
+                }
+            }
+        }
+        likelyToKeepUpObserver = item.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { [weak self] item, _ in
+            Task { @MainActor in
+                guard let self, self.player.currentItem === item, self.loadToken == token else { return }
+                if item.isPlaybackLikelyToKeepUp {
+                    self.loadingTask?.cancel()
+                    self.isLoading = false
+                    if self.isPlaying && self.player.rate == 0 {
+                        self.player.play()
+                        if self.playbackRate != 1.0 { self.player.rate = self.playbackRate }
+                    }
+                }
+            }
+        }
+        stallObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemPlaybackStalled,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isPlaying, self.player.currentItem === item else { return }
+                self.isLoading = true
+            }
+        }
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.player.currentItem === item else { return }
+                self.handleTrackEnded()
             }
         }
     }

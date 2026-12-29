@@ -31,6 +31,7 @@ struct NocturneRootView: View {
             }
         }
         .environment(feedback)
+        .environment(\.locale, Locale(identifier: "en"))
         .nocturneTheme(settings, scheme: systemScheme)
         .preferredColorScheme(settings.preferredColorScheme)
         .animation(.easeInOut(duration: 0.25), value: shouldShowShell)
@@ -84,7 +85,7 @@ struct NocturneAppShell: View {
     private var feedbackClearance: CGFloat {
         let usesNative: Bool
         if #available(iOS 26.1, *) { usesNative = prefersNativePlayerAccessory } else { usesNative = false }
-        let dockIsVisible = player.current != nil || (!usesNative && telegram.isOfflineStable)
+        let dockIsVisible = (selection != 1 && player.current != nil) || (!usesNative && telegram.isOfflineStable)
         let top = [dockIsVisible ? dockTop : nil, telegram.isOfflineStable ? offlineTop : nil].compactMap { $0 }.min()
         return top.map { max(16, shellBottom - $0 + 12) } ?? 72
     }
@@ -96,38 +97,44 @@ struct NocturneAppShell: View {
         return Group {
             if #available(iOS 26.1, *), prefersNativePlayerAccessory {
                 TabView(selection: tabSelection) {
-                    Tab("Home", systemImage: "house", value: 0) { NHomeView(onSearch: openSearch).modifier(NOfflineDock(onTopChange: { offlineTop = $0 })) }
-                    Tab("Library", systemImage: "books.vertical", value: 1) { NLibraryView(pendingPlayerSource: $pendingPlayerSource, onSearch: openSearch).modifier(NOfflineDock(onTopChange: { offlineTop = $0 })) }
-                    if AppConfig.aiEnabled && settings.aiTabEnabled {
-                        Tab("AI", systemImage: "sparkles", value: 2) { NAIView().modifier(NOfflineDock(onTopChange: { offlineTop = $0 })) }
-                            .badge(hasSeenAITab ? nil : Text("New"))
+                    Tab("Channels", systemImage: "antenna.radiowaves.left.and.right", value: 0) {
+                        NChannelsConnectView(onStartMixtrax: { selection = 1 })
+                            .modifier(NOfflineDock(onTopChange: { offlineTop = $0 }))
                     }
-                    Tab("Settings", systemImage: "gearshape", value: 3) { NSettingsView().modifier(NOfflineDock(onTopChange: { offlineTop = $0 })) }
+                    Tab("MIXTRAX", systemImage: "waveform.circle.fill", value: 1) {
+                        NMixtraxView(onOpenChannels: { selection = 0 })
+                            .modifier(NOfflineDock(onTopChange: { offlineTop = $0 }))
+                    }
+                    Tab("Library", systemImage: "books.vertical", value: 2) {
+                        NLibraryView(pendingPlayerSource: $pendingPlayerSource, onSearch: openSearch)
+                            .modifier(NOfflineDock(onTopChange: { offlineTop = $0 }))
+                    }
+                    Tab("Settings", systemImage: "gearshape", value: 3) {
+                        NSettingsView()
+                            .modifier(NOfflineDock(onTopChange: { offlineTop = $0 }))
+                    }
                     Tab("Search", systemImage: "magnifyingglass", value: 4,
                         role: .search) {
-                        NSearchView(isTab: true, sharedInput: searchInput).modifier(NOfflineDock(onTopChange: { offlineTop = $0 }))
+                        NSearchView(isTab: true, sharedInput: searchInput)
+                            .modifier(NOfflineDock(onTopChange: { offlineTop = $0 }))
                     }
                 }
                 .tabBarMinimizeBehavior(player.current == nil ? .never : .onScrollDown)
-                // Keep the TabView's identity when playback starts/stops; an empty accessory
-                // closure on 26.0 can leave a blank bar, hence the explicit 26.1 API.
-                .tabViewBottomAccessory(isEnabled: player.current != nil) {
+                // Keep the TabView's identity when playback starts/stops; hide accessory on MIXTRAX deck.
+                .tabViewBottomAccessory(isEnabled: player.current != nil && selection != 1) {
                     NTabMiniPlayer(onExpand: { showNowPlaying = true }, onTopChange: { dockTop = $0 })
                 }
                 .environment(\.nUsesNativePlayerAccessory, true)
-                .environment(\.nMiniDockTop, [player.current == nil ? nil : dockTop,
+                .environment(\.nMiniDockTop, [(player.current == nil || selection == 1) ? nil : dockTop,
                     telegram.isOfflineStable ? offlineTop : nil].compactMap { $0 }.min())
             } else {
                 TabView(selection: tabSelection) {
-                    NHomeView(onSearch: openSearch).nMiniDock(onDockTopChange: { dockTop = $0 }) { showNowPlaying = true }
-                        .tabItem { Label("Home", systemImage: "house") }.tag(0)
+                    NChannelsConnectView(onStartMixtrax: { selection = 1 })
+                        .tabItem { Label("Channels", systemImage: "antenna.radiowaves.left.and.right") }.tag(0)
+                    NMixtraxView(onOpenChannels: { selection = 0 })
+                        .tabItem { Label("MIXTRAX", systemImage: "waveform.circle.fill") }.tag(1)
                     NLibraryView(pendingPlayerSource: $pendingPlayerSource, onSearch: openSearch).nMiniDock(onDockTopChange: { dockTop = $0 }) { showNowPlaying = true }
-                        .tabItem { Label("Library", systemImage: "books.vertical") }.tag(1)
-                    if AppConfig.aiEnabled && settings.aiTabEnabled {
-                        NAIView().nMiniDock(onDockTopChange: { dockTop = $0 }) { showNowPlaying = true }
-                            .tabItem { Label("AI", systemImage: "sparkles") }.tag(2)
-                            .badge(hasSeenAITab ? nil : "New")
-                    }
+                        .tabItem { Label("Library", systemImage: "books.vertical") }.tag(2)
                     NSettingsView().nMiniDock(onDockTopChange: { dockTop = $0 }) { showNowPlaying = true }
                         .tabItem { Label("Settings", systemImage: "gearshape") }.tag(3)
                     NSearchView(isTab: true, sharedInput: searchInput).nMiniDock(onDockTopChange: { dockTop = $0 }) { showNowPlaying = true }
@@ -148,7 +155,7 @@ struct NocturneAppShell: View {
         .overlay(alignment: .top) { TopStatusBarShadow() }
         .nowPlayingPresentation(isPresented: $showNowPlaying, onOpenSource: { source in
             showNowPlaying = false
-            selection = 1
+            selection = 2
             pendingPlayerSource = source
         })
         // Playing a song updates the dock; browsing stays on the current screen.
