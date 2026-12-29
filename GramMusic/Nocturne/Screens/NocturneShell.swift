@@ -6,12 +6,14 @@ import SwiftUI
 /// the redesigned login/import/player land in later passes.)
 struct NocturneRootView: View {
     @Environment(TelegramService.self) private var telegram
+    @Environment(BotSyncService.self) private var botSync
     @Environment(AppSettings.self) private var settings
     @Environment(ImportStore.self) private var importStore
     @Environment(\.colorScheme) private var systemScheme
     @State private var feedback = NActionFeedback()
 
     private var shouldShowShell: Bool {
+        if botSync.isConnected { return true }
         if telegram.authState == .ready { return true }
         // A cached session shows the shell during the initializing flash so a relaunch doesn't
         // blink the login screen — but not once we know the session ended (remote sign-out),

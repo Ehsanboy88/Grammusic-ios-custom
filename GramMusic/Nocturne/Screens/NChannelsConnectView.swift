@@ -5,6 +5,7 @@ import SwiftUI
 struct NChannelsConnectView: View {
     @Environment(\.theme) private var theme
     @Environment(TelegramService.self) private var telegram
+    @Environment(BotSyncService.self) private var botSync
     @Environment(ImportStore.self) private var importStore
     @Environment(PlayerEngine.self) private var player
 
@@ -15,6 +16,22 @@ struct NChannelsConnectView: View {
     @State private var loadedTracksCount = 0
     @State private var loadingChannelTitle = ""
     @State private var loadError: String?
+    @State private var showDisconnectConfirm = false
+
+    private var filteredBotChannels: [BotChannel] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let sorted = botSync.channels.sorted { botSync.trackCount(in: $0.id) > botSync.trackCount(in: $1.id) }
+        guard !q.isEmpty else { return sorted }
+        return sorted.filter {
+            $0.title.lowercased().contains(q) ||
+            ($0.username?.lowercased().contains(q) ?? false) ||
+            $0.kindLabel.lowercased().contains(q)
+        }
+    }
+
+    private var allBotVisibleSelected: Bool {
+        !filteredBotChannels.isEmpty && filteredBotChannels.allSatisfy(\.isSelected)
+    }
 
     private var audioChats: [TelegramChat] {
         let base = telegram.chats.filter { ($0.audioCount ?? 0) > 0 || $0.kind == .savedMessages }
@@ -48,15 +65,26 @@ struct NChannelsConnectView: View {
                 VStack(spacing: 0) {
                     ScrollView {
                         VStack(spacing: 16) {
-                            connectionCard
-                            channelControlsRow
+                            if botSync.isConnected {
+                                botConnectionCard
+                                botControlsRow
 
-                            if telegram.isLoadingChats && audioChats.isEmpty {
-                                loadingState
-                            } else if audioChats.isEmpty {
-                                emptyState
+                                if filteredBotChannels.isEmpty {
+                                    botEmptyState
+                                } else {
+                                    botChannelsList
+                                }
                             } else {
-                                channelsList
+                                connectionCard
+                                channelControlsRow
+
+                                if telegram.isLoadingChats && audioChats.isEmpty {
+                                    loadingState
+                                } else if audioChats.isEmpty {
+                                    emptyState
+                                } else {
+                                    channelsList
+                                }
                             }
                         }
                         .padding(.horizontal, 16)
@@ -64,7 +92,11 @@ struct NChannelsConnectView: View {
                         .padding(.bottom, 120)
                     }
                     .refreshable {
-                        await telegram.refreshChats(force: true)
+                        if botSync.isConnected {
+                            await botSync.syncUpdates()
+                        } else {
+                            await telegram.refreshChats(force: true)
+                        }
                     }
                 }
             }
@@ -74,11 +106,256 @@ struct NChannelsConnectView: View {
                 launchBar
             }
             .task {
-                if telegram.chats.isEmpty {
+                if botSync.isConnected {
+                    await botSync.syncUpdates()
+                } else if telegram.chats.isEmpty {
                     await telegram.refreshChats(force: true)
                 }
             }
+            .confirmationDialog(
+                "Disconnect @\(botSync.botUsername)?",
+                isPresented: $showDisconnectConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Disconnect Bot & Clear Cache", role: .destructive) {
+                    player.stop()
+                    botSync.disconnect()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This removes the bot token and locally downloaded bot tracks from this iPhone.")
+            }
         }
+    }
+
+    // MARK: - Bot Mode Cards & Controls
+
+    private var botConnectionCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 14) {
+                ZStack {
+                    Circle()
+                        .fill(Color.green.opacity(0.18))
+                        .frame(width: 48, height: 48)
+                    Image(systemName: "paperplane.circle.fill")
+                        .font(.system(size: 24, weight: .semibold))
+                        .foregroundStyle(.green)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(Color.green)
+                            .frame(width: 8, height: 8)
+                        Text("Bot Connected")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(theme.text)
+                    }
+                    Text("@\(botSync.botUsername) · \(botSync.tracks.count) tracks · \(botSync.selectedDownloadedCount) offline")
+                        .font(.footnote)
+                        .foregroundStyle(theme.text2)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 8)
+
+                Menu {
+                    if let botURL = URL(string: "https://t.me/\(botSync.botUsername)"), !botSync.botUsername.isEmpty {
+                        Link(destination: botURL) {
+                            Label("Open @\(botSync.botUsername) in Telegram", systemImage: "paperplane")
+                        }
+                    }
+                    Button(role: .destructive) {
+                        showDisconnectConfirm = true
+                    } label: {
+                        Label("Disconnect Bot", systemImage: "rectangle.portrait.and.arrow.right")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 20))
+                        .foregroundStyle(theme.text2)
+                }
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    Task { await botSync.syncUpdates() }
+                } label: {
+                    HStack(spacing: 6) {
+                        if botSync.isSyncing {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                        }
+                        Text(botSync.isSyncing ? "Syncing…" : "Sync Now")
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(theme.accentColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(botSync.isSyncing)
+
+                Button {
+                    Task { await botSync.downloadAllSelected() }
+                } label: {
+                    HStack(spacing: 6) {
+                        if botSync.isDownloadingAll {
+                            ProgressView().controlSize(.small)
+                            Text(botSync.downloadAllProgress)
+                        } else {
+                            Image(systemName: "arrow.down.circle")
+                            Text("Save Offline")
+                        }
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(theme.text)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(theme.elev2, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(botSync.isDownloadingAll || botSync.selectedTracks.isEmpty)
+            }
+
+            if let msg = botSync.lastSyncMessage {
+                Text(msg)
+                    .font(.caption)
+                    .foregroundStyle(theme.text2)
+            }
+            if let err = botSync.lastError {
+                Text(err)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.orange)
+            }
+        }
+        .padding(14)
+        .background(theme.elev, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(theme.hairline, lineWidth: 0.75)
+        )
+    }
+
+    private var botControlsRow: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Bot Music Sources")
+                    .font(.headline)
+                    .foregroundStyle(theme.text)
+                Text("\(botSync.selectedChannels.count) selected · \(botSync.selectedTracks.count) tracks ready")
+                    .font(.caption)
+                    .foregroundStyle(theme.text2)
+            }
+
+            Spacer()
+
+            if !filteredBotChannels.isEmpty {
+                Button(allBotVisibleSelected ? "Clear" : "Select All") {
+                    if allBotVisibleSelected {
+                        botSync.clearChannelSelection()
+                    } else {
+                        botSync.selectAllChannels()
+                    }
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(theme.accentColor)
+            }
+        }
+    }
+
+    private var botChannelsList: some View {
+        LazyVStack(spacing: 10) {
+            ForEach(filteredBotChannels) { channel in
+                let count = botSync.trackCount(in: channel.id)
+                Button {
+                    botSync.toggleChannel(channel.id)
+                } label: {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            Circle()
+                                .fill(theme.accentColor.opacity(0.18))
+                                .frame(width: 48, height: 48)
+                            Image(systemName: channel.kindLabel == "Bot DM" ? "tray.and.arrow.down.fill" : "music.note.list")
+                                .font(.system(size: 19, weight: .semibold))
+                                .foregroundStyle(theme.accentColor)
+                        }
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(channel.title)
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(theme.text)
+                                .lineLimit(1)
+                            HStack(spacing: 6) {
+                                Text(channel.kindLabel)
+                                    .font(.caption)
+                                    .foregroundStyle(theme.text2)
+                                Text("· \(count) \(count == 1 ? "track" : "tracks")")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(theme.accentColor)
+                            }
+                        }
+
+                        Spacer(minLength: 8)
+
+                        Image(systemName: channel.isSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 24))
+                            .foregroundStyle(channel.isSelected ? theme.accentColor : theme.text3)
+                    }
+                    .padding(12)
+                    .background(
+                        channel.isSelected ? theme.accentColor.opacity(0.10) : theme.elev,
+                        in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(channel.isSelected ? theme.accentColor.opacity(0.45) : theme.hairline, lineWidth: channel.isSelected ? 1.2 : 0.75)
+                    )
+                }
+                .buttonStyle(.plain)
+                .contextMenu {
+                    Button(role: .destructive) {
+                        botSync.removeChannel(channel.id)
+                    } label: {
+                        Label("Remove Channel", systemImage: "trash")
+                    }
+                }
+            }
+        }
+    }
+
+    private var botEmptyState: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "tray.and.arrow.down.fill")
+                .font(.system(size: 38))
+                .foregroundStyle(theme.accentColor)
+            Text("Forward Songs to @\(botSync.botUsername)")
+                .font(.headline)
+                .foregroundStyle(theme.text)
+            Text("Add @\(botSync.botUsername) as Admin to any private channel, or simply forward MP3/M4A songs straight to @\(botSync.botUsername) in Telegram, then tap Sync Now.")
+                .font(.footnote)
+                .foregroundStyle(theme.text2)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 12)
+            if let botURL = URL(string: "https://t.me/\(botSync.botUsername)"), !botSync.botUsername.isEmpty {
+                Link(destination: botURL) {
+                    Label("Open @\(botSync.botUsername)", systemImage: "paperplane.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 10)
+                        .background(theme.accentColor, in: Capsule())
+                }
+                .padding(.top, 4)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 36)
+        .padding(.horizontal, 16)
+        .background(theme.elev, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(theme.hairline, lineWidth: 0.75))
     }
 
     // MARK: - Telegram Status Card
@@ -259,7 +536,8 @@ struct NChannelsConnectView: View {
     // MARK: - Bottom Launch Bar
 
     private var launchBar: some View {
-        VStack(spacing: 8) {
+        let hasSelection = botSync.isConnected ? !botSync.selectedTracks.isEmpty : !selectedChats.isEmpty
+        return VStack(spacing: 8) {
             if let loadError {
                 Text(loadError)
                     .font(.caption.weight(.medium))
@@ -268,7 +546,13 @@ struct NChannelsConnectView: View {
             }
 
             Button {
-                Task { await startMixtraxFromSelection() }
+                Task {
+                    if botSync.isConnected {
+                        startMixtraxFromBot()
+                    } else {
+                        await startMixtraxFromSelection()
+                    }
+                }
             } label: {
                 HStack(spacing: 10) {
                     if isLoadingMix {
@@ -277,6 +561,14 @@ struct NChannelsConnectView: View {
                         Text(loadingChannelTitle.isEmpty
                              ? "Loading tracks (\(loadedTracksCount))…"
                              : "Syncing \(loadingChannelTitle) (\(loadedTracksCount))…")
+                            .font(.headline)
+                            .lineLimit(1)
+                    } else if botSync.isConnected {
+                        Image(systemName: "waveform.circle.fill")
+                            .font(.system(size: 20, weight: .bold))
+                        Text(botSync.selectedTracks.isEmpty
+                             ? "Sync & Select Songs"
+                             : "Start MIXTRAX · \(botSync.selectedTracks.count) \(botSync.selectedTracks.count == 1 ? "Track" : "Tracks")")
                             .font(.headline)
                             .lineLimit(1)
                     } else {
@@ -293,7 +585,7 @@ struct NChannelsConnectView: View {
                 .frame(maxWidth: .infinity)
                 .frame(height: 54)
                 .background(
-                    selectedChats.isEmpty
+                    !hasSelection
                     ? AnyShapeStyle(theme.text3.opacity(0.45))
                     : AnyShapeStyle(
                         LinearGradient(
@@ -306,8 +598,8 @@ struct NChannelsConnectView: View {
                 )
             }
             .buttonStyle(.plain)
-            .disabled(selectedChats.isEmpty || isLoadingMix)
-            .shadow(color: theme.accentColor.opacity(selectedChats.isEmpty ? 0 : 0.35), radius: 14, y: 6)
+            .disabled(!hasSelection || isLoadingMix)
+            .shadow(color: theme.accentColor.opacity(!hasSelection ? 0 : 0.35), radius: 14, y: 6)
         }
         .padding(.horizontal, 16)
         .padding(.top, 10)
@@ -319,6 +611,21 @@ struct NChannelsConnectView: View {
                 endPoint: .bottom
             )
         )
+    }
+
+    @MainActor
+    private func startMixtraxFromBot() {
+        let targets = botSync.selectedTracks
+        guard !targets.isEmpty else {
+            loadError = "Select at least one channel with tracks first."
+            return
+        }
+        loadError = nil
+        let context = botSync.selectedChannels.count == 1
+            ? botSync.selectedChannels[0].title
+            : "MIXTRAX · \(botSync.selectedChannels.count) Sources"
+        player.startMixtrax(tracks: targets, context: context, shuffle: player.isShuffle)
+        onStartMixtrax()
     }
 
     // MARK: - Load & Launch MIXTRAX

@@ -7,6 +7,7 @@ import SwiftUI
 struct NLoginView: View {
     @Environment(\.theme) private var theme
     @Environment(TelegramService.self) private var telegram
+    @Environment(BotSyncService.self) private var botSync
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     enum Step { case phone, code, twofa }
@@ -22,6 +23,7 @@ struct NLoginView: View {
     @State private var showTerms = false
     @State private var showCountryPicker = false
     @State private var showApiSheet = false
+    @State private var showBotSheet = false
     @State private var apiCredentialsTick = 0
     @State private var resendSeconds = 0
     @State private var resendTimerTask: Task<Void, Never>?
@@ -292,6 +294,31 @@ struct NLoginView: View {
                     .font(.system(size: 13.5, weight: .medium))
                     .foregroundStyle(theme.accentColor)
             }
+
+            Button {
+                showBotSheet = true
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "sparkles.rectangle.stack.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text("Connect @BotFather Bot · No API Keys")
+                        .font(.system(size: 14, weight: .semibold))
+                }
+                .foregroundStyle(.white)
+                .frame(maxWidth: 320)
+                .padding(.vertical, 12)
+                .background(
+                    LinearGradient(
+                        colors: [theme.accentColor, Color(red: 0.0, green: 0.78, blue: 0.92)],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    ),
+                    in: Capsule()
+                )
+                .shadow(color: theme.accentColor.opacity(0.35), radius: 10, y: 4)
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 4)
 
             HStack(spacing: 10) {
                 Button {
@@ -815,6 +842,9 @@ struct NLoginView: View {
                 Task { await telegram.reconfigureWithCredentials() }
             }
         }
+        .sheet(isPresented: $showBotSheet) {
+            NBotConnectSheet(botSync: botSync)
+        }
     }
 
     private var continueLabel: String {
@@ -1005,6 +1035,80 @@ private struct NApiCredentialsSheet: View {
                         dismiss()
                     }
                     .fontWeight(.semibold)
+                }
+            }
+        }
+    }
+}
+
+/// Connect directly via a free `@BotFather` bot token — zero `my.telegram.org` API keys needed.
+/// Supports private channels (bot added as Admin) and forwarding songs directly to the bot DM.
+private struct NBotConnectSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let botSync: BotSyncService
+
+    @State private var token = ""
+    @State private var isConnecting = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    SecureField("Paste @BotFather token (123456:ABC...)", text: $token)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.system(.body, design: .monospaced))
+                } header: {
+                    Text("Telegram Bot Token")
+                } footer: {
+                    Text("Your token stays only on this iPhone. Full MP3/M4A files up to 20 MB download directly from Telegram for offline MIXTRAX playback.")
+                }
+
+                if let errorMessage {
+                    Section {
+                        Text(errorMessage)
+                            .foregroundStyle(.red)
+                            .font(.footnote)
+                    }
+                }
+
+                Section("Quick 30-Second Setup") {
+                    Label("1. Open @BotFather in Telegram and send /newbot", systemImage: "1.circle.fill")
+                    Label("2. Copy the bot token and paste it above", systemImage: "2.circle.fill")
+                    Label("3. Add the bot as Admin to a channel (or forward songs directly to your bot)", systemImage: "3.circle.fill")
+                    Link(destination: URL(string: "https://t.me/BotFather")!) {
+                        Label("Open @BotFather in Telegram", systemImage: "paperplane.fill")
+                    }
+                }
+            }
+            .navigationTitle("Connect Bot")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        Task {
+                            isConnecting = true
+                            errorMessage = nil
+                            defer { isConnecting = false }
+                            do {
+                                try await botSync.connect(token: token)
+                                dismiss()
+                            } catch {
+                                errorMessage = error.localizedDescription
+                            }
+                        }
+                    } label: {
+                        if isConnecting {
+                            ProgressView()
+                        } else {
+                            Text("Connect").fontWeight(.semibold)
+                        }
+                    }
+                    .disabled(token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isConnecting)
                 }
             }
         }

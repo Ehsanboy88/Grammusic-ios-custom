@@ -1,5 +1,6 @@
 import SwiftUI
 import SwiftData
+import AVFoundation
 #if canImport(FirebaseCore)
 import FirebaseCore
 #endif
@@ -11,6 +12,7 @@ import FirebaseCrashlytics
 struct GramMusicApp: App {
 
     @State private var telegram: TelegramService
+    @State private var botSync: BotSyncService
     @State private var player: PlayerEngine
     @State private var settings = AppSettings()         // Nocturne design system
     @State private var importStore: ImportStore         // imported-chats onboarding state
@@ -40,33 +42,59 @@ struct GramMusicApp: App {
         // downloaded set from it on launch.
         telegramService.attachModelContext(modelContainer.mainContext)
         _telegram = State(initialValue: telegramService)
+        let botSyncService = BotSyncService()
+        _botSync = State(initialValue: botSyncService)
         let engine = PlayerEngine(
-            fileProvider: { track in try await telegramService.localFile(for: track) },
-            itemProvider: { track in try await telegramService.playerItem(for: track) },
-            artworkProvider: { track in await telegramService.highResArtwork(for: track) }
+            fileProvider: { track in
+                if track.isBotTrack {
+                    return try await botSyncService.localFile(for: track)
+                }
+                return try await telegramService.localFile(for: track)
+            },
+            itemProvider: { track in
+                if track.isBotTrack {
+                    let url = try await botSyncService.localFile(for: track)
+                    return AVPlayerItem(url: url)
+                }
+                return try await telegramService.playerItem(for: track)
+            },
+            artworkProvider: { track in
+                if track.isBotTrack {
+                    return track.artworkData
+                }
+                return await telegramService.highResArtwork(for: track)
+            }
         )
         // Fires only once a track has genuinely been listened to — a skipped track is not recorded.
         engine.onTrackStarted = { track in
-            telegramService.recordRecent(track)
+            if !track.isBotTrack {
+                telegramService.recordRecent(track)
+            }
             AnalyticsService.logPlayTrack()
         }
         let playlistContext = modelContainer.mainContext
         engine.onSearchTrackListened = { track in
-            PlaylistService(context: playlistContext).recordSearchListen(track,
-                enabled: UserDefaults.standard.bool(forKey: StorageKeys.saveSearchResults))
+            if !track.isBotTrack {
+                PlaylistService(context: playlistContext).recordSearchListen(track,
+                    enabled: UserDefaults.standard.bool(forKey: StorageKeys.saveSearchResults))
+            }
         }
         // The engine declares what playback needs, in order (playing track, next, lookahead) and
         // the service schedules it. Fires on every load and queue edit, before the listen
         // threshold, so downloads re-aim the moment the queue moves.
         engine.onDownloadPlanChanged = { plan in
-            telegramService.planPlaybackDownloads(plan)
+            let tdlibOnly = plan.filter { !$0.isBotTrack }
+            if !tdlibOnly.isEmpty {
+                telegramService.planPlaybackDownloads(tdlibOnly)
+            }
         }
         // Offline, un-downloaded tracks can't stream — the player hops over them and brings them
         // back once online (the queue is preserved).
         // `isAvailableOffline`, not `isDownloaded`: a cached track is a real file on disk and plays
         // with no network, so the player must not hop over it offline.
         engine.isUnavailableOffline = { track in
-            telegramService.isHidden(track) || (telegramService.isOffline && !telegramService.isAvailableOffline(track))
+            if track.isBotTrack { return false }
+            return telegramService.isHidden(track) || (telegramService.isOffline && !telegramService.isAvailableOffline(track))
         }
         engine.unavailableQueueNotice = { tracks in
             if !tracks.isEmpty && tracks.allSatisfy(telegramService.isHidden) {
@@ -79,7 +107,10 @@ struct GramMusicApp: App {
         // downloaded music offline. Returns [] when there's nothing, and the engine then loops the
         // queue it already has.
         engine.autoplayProvider = { seed, exclude in
-            telegramService.autoplayCandidates(seed: seed, excluding: exclude)
+            if seed.isBotTrack {
+                return botSyncService.autoplayCandidates(excluding: exclude)
+            }
+            return telegramService.autoplayCandidates(seed: seed, excluding: exclude)
         }
         // State that outlives the account otherwise: on a sign-out — deliberate *or* forced from
         // another device — playback would keep running with the mini-player docked over the login
@@ -88,7 +119,9 @@ struct GramMusicApp: App {
         let imports = ImportStore()
         _importStore = State(initialValue: imports)
         telegramService.onSessionEnded = { [weak engine] in
-            engine?.stop()
+            if !botSyncService.isConnected {
+                engine?.stop()
+            }
             imports.clear()
         }
         // Blocking a source has to take effect in the player too, not just in the lists — see
@@ -112,6 +145,7 @@ struct GramMusicApp: App {
         WindowGroup {
             NocturneRootView()
                 .environment(telegram)
+                .environment(botSync)
                 .environment(player)
                 .environment(settings)
                 .environment(importStore)
