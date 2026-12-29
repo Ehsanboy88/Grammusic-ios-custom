@@ -21,6 +21,8 @@ struct NLoginView: View {
     @State private var busy = false
     @State private var showTerms = false
     @State private var showCountryPicker = false
+    @State private var showApiSheet = false
+    @State private var apiCredentialsTick = 0
     @State private var resendSeconds = 0
     @State private var resendTimerTask: Task<Void, Never>?
     @State private var isResending = false
@@ -290,6 +292,46 @@ struct NLoginView: View {
                     .font(.system(size: 13.5, weight: .medium))
                     .foregroundStyle(theme.accentColor)
             }
+
+            HStack(spacing: 10) {
+                Button {
+                    showApiSheet = true
+                } label: {
+                    let ready = apiCredentialsTick >= 0 && AppConfig.hasValidCredentials
+                    Label(ready ? "API Keys Ready" : "Set API Keys",
+                          systemImage: ready ? "checkmark.shield.fill" : "key.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(ready ? .green : theme.text)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(theme.elev, in: Capsule())
+                        .overlay(
+                            Capsule().stroke((ready ? Color.green : theme.hairline).opacity(0.6), lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    Task {
+                        busy = true
+                        defer { busy = false }
+                        await telegram.startDemoSession()
+                    }
+                } label: {
+                    Label("Try Demo Mode", systemImage: "play.circle.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(theme.accentColor)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(theme.accentColor.opacity(0.12), in: Capsule())
+                        .overlay(
+                            Capsule().stroke(theme.accentColor.opacity(0.35), lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(busy)
+            }
+            .padding(.top, 4)
 
             if step == .phone, let error = telegram.lastError {
                 errorCallout(error)
@@ -767,6 +809,12 @@ struct NLoginView: View {
         }
         .animation(.snappy, value: step)
         .sheet(isPresented: $showTerms) { NTermsSheet() }
+        .sheet(isPresented: $showApiSheet) {
+            NApiCredentialsSheet {
+                apiCredentialsTick += 1
+                Task { await telegram.reconfigureWithCredentials() }
+            }
+        }
     }
 
     private var continueLabel: String {
@@ -871,5 +919,94 @@ private extension String {
             "٥": "5", "٦": "6", "٧": "7", "٨": "8", "٩": "9"
         ]
         return String(map { mappings[$0] ?? $0 })
+    }
+}
+
+/// In-app sheet to paste Telegram API ID & Hash from my.telegram.org — stored locally on the
+/// device and applied immediately by restarting TDLib (no rebuild required).
+private struct NApiCredentialsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var onSaved: () -> Void
+
+    @State private var apiIdText = AppConfig.telegramApiId > 0 ? String(AppConfig.telegramApiId) : ""
+    @State private var apiHashText = AppConfig.telegramApiHash == "your_api_hash_here" ? "" : AppConfig.telegramApiHash
+    @State private var validationError: String?
+
+    private var parsedApiId: Int? {
+        let digits = apiIdText.convertingNonEnglishDigits.filter(\.isNumber)
+        guard let value = Int(digits), value > 0 else { return nil }
+        return value
+    }
+
+    private var cleanedHash: String {
+        apiHashText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("API ID (numbers, e.g. 12345678)", text: $apiIdText)
+                        .keyboardType(.numberPad)
+                        .autocorrectionDisabled()
+                    TextField("API Hash (32 characters)", text: $apiHashText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                } header: {
+                    Text("Telegram API Credentials")
+                } footer: {
+                    Text("Get your own free keys from my.telegram.org → API development tools. They are saved only on this iPhone and never require rebuilding the app.")
+                }
+
+                if let validationError {
+                    Section {
+                        Text(validationError)
+                            .foregroundStyle(.red)
+                            .font(.footnote)
+                    }
+                }
+
+                Section {
+                    Link(destination: URL(string: "https://my.telegram.org/apps")!) {
+                        Label("Open my.telegram.org/apps", systemImage: "safari")
+                    }
+                    if AppConfig.hasCustomCredentials {
+                        Button(role: .destructive) {
+                            AppConfig.clearCustomCredentials()
+                            apiIdText = ""
+                            apiHashText = ""
+                            onSaved()
+                            dismiss()
+                        } label: {
+                            Label("Clear Saved API Keys", systemImage: "trash")
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Set API Keys")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        guard let apiId = parsedApiId else {
+                            validationError = "Please enter a valid numeric API ID."
+                            return
+                        }
+                        guard cleanedHash.count >= 16 else {
+                            validationError = "Please paste the full API Hash from my.telegram.org."
+                            return
+                        }
+                        AppConfig.saveCustomCredentials(apiId: apiId, apiHash: cleanedHash)
+                        onSaved()
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        }
     }
 }

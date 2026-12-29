@@ -31,13 +31,38 @@ enum AppConfig {
         set { UserDefaults.standard.set(newValue, forKey: streamingKey) }
     }
 
+    private static let customApiIdKey = "n_custom_telegram_api_id"
+    private static let customApiHashKey = "n_custom_telegram_api_hash"
+
     static var telegramApiId: Int {
+        let saved = UserDefaults.standard.integer(forKey: customApiIdKey)
+        if saved > 0 { return saved }
         let raw = infoValue("TelegramApiId") ?? "0"
         return Int(raw) ?? 0
     }
 
     static var telegramApiHash: String {
-        infoValue("TelegramApiHash") ?? ""
+        if let saved = UserDefaults.standard.string(forKey: customApiHashKey)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !saved.isEmpty {
+            return saved
+        }
+        return infoValue("TelegramApiHash") ?? ""
+    }
+
+    static var hasCustomCredentials: Bool {
+        let savedId = UserDefaults.standard.integer(forKey: customApiIdKey)
+        let savedHash = UserDefaults.standard.string(forKey: customApiHashKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return savedId > 0 && !savedHash.isEmpty
+    }
+
+    static func saveCustomCredentials(apiId: Int, apiHash: String) {
+        UserDefaults.standard.set(apiId, forKey: customApiIdKey)
+        UserDefaults.standard.set(apiHash.trimmingCharacters(in: .whitespacesAndNewlines), forKey: customApiHashKey)
+    }
+
+    static func clearCustomCredentials() {
+        UserDefaults.standard.removeObject(forKey: customApiIdKey)
+        UserDefaults.standard.removeObject(forKey: customApiHashKey)
     }
 
     /// True when real, non-placeholder credentials are present.

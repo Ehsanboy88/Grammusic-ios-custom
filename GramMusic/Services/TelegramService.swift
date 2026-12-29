@@ -1093,13 +1093,41 @@ final class TelegramService {
     /// with backoff, and only report a failure once we've genuinely run out of attempts. A wrong
     /// code or an invalid number is classified `.backend` by the TDLib mapper, so it is *not*
     /// retried and reaches the user immediately — the retries only ever absorb dropped links.
+    /// One-tap demo sign-in using the built-in mock Telegram library (no API keys required).
+    func startDemoSession() async {
+        lastError = nil
+        sessionExpiredNotice = nil
+        isDemoMode = true
+        AppConfig.isDemoModeActive = true
+        stopObservers()
+        backend = MockTelegramBackend(persistsSession: true, startsSignedIn: true)
+        startObservers()
+        await backend.start()
+    }
+
+    /// Re-initializes TDLib after saving Telegram API ID & Hash inside the app (no rebuild needed).
+    func reconfigureWithCredentials() async {
+        lastError = nil
+        sessionExpiredNotice = nil
+        if backend is MockTelegramBackend {
+            await exitDemoMode()
+        } else {
+            await backend.resetAuth()
+        }
+        await awaitAuthPrompt(timeout: 6)
+    }
+
     @discardableResult
     func setPhoneNumber(_ phone: String) async -> Bool {
         if AppConfig.isDemoPhoneNumber(phone) {
-            await enterDemoMode()
-        } else {
-            await exitDemoMode()
+            await startDemoSession()
+            return true
         }
+        guard AppConfig.hasValidCredentials else {
+            lastError = "Telegram API keys are not set yet. Tap \"Set API Keys\" below to paste your API ID & Hash from my.telegram.org, or tap \"Try Demo Mode\"."
+            return false
+        }
+        await exitDemoMode()
         await awaitAuthPrompt()
         await awaitConnection()
         return await run(policy: .auth, timeout: .seconds(12)) { try await self.backend.setPhoneNumber(phone) }
