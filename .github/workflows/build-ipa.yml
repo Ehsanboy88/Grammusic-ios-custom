@@ -38,7 +38,10 @@ jobs:
         run: |
           xcodebuild -version
           if ! command -v xcodegen >/dev/null 2>&1; then
-            brew install xcodegen
+            curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip -o "$RUNNER_TEMP/xcodegen.zip"
+            unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+            chmod +x "$RUNNER_TEMP/xcodegen/bin/xcodegen" "$RUNNER_TEMP/xcodegen/install.sh"
+            sudo "$RUNNER_TEMP/xcodegen/install.sh"
           fi
           xcodegen --version
 
