@@ -1,0 +1,109 @@
+name: Build Unsigned iOS IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      allow_demo_without_secrets:
+        description: "Build with placeholder credentials (demo mode +1 555 0100 only)"
+        required: false
+        type: boolean
+        default: false
+      configuration:
+        description: "Build configuration"
+        required: false
+        type: choice
+        options:
+          - Release
+          - Debug
+        default: Release
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ipa:
+    name: Build GramMusic (.unsigned.ipa)
+    runs-on: macos-26
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Check Xcode and install XcodeGen
+        run: |
+          xcodebuild -version
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Configure Telegram API credentials
+        env:
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          ALLOW_DEMO: ${{ inputs.allow_demo_without_secrets }}
+        run: |
+          if [[ -n "$TELEGRAM_API_ID" && -n "$TELEGRAM_API_HASH" ]]; then
+            printf 'TELEGRAM_API_ID = %s\nTELEGRAM_API_HASH = %s\n' "$TELEGRAM_API_ID" "$TELEGRAM_API_HASH" > Config/Secrets.xcconfig
+            echo "Configured Config/Secrets.xcconfig from GitHub Secrets."
+          elif [[ "$ALLOW_DEMO" == "true" ]]; then
+            cp Config/Secrets.example.xcconfig Config/Secrets.xcconfig
+            echo "WARNING: Using placeholder credentials (demo mode only: +1 555 0100)."
+          else
+            echo "::error::Missing TELEGRAM_API_ID or TELEGRAM_API_HASH repository secrets. Add them under Settings -> Secrets and variables -> Actions, or re-run with allow_demo_without_secrets=true."
+            exit 1
+          fi
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned iOS app
+        env:
+          BUILD_CONFIG: ${{ inputs.configuration || 'Release' }}
+        run: |
+          xcodebuild \
+            -project GramMusic.xcodeproj \
+            -scheme GramMusic \
+            -configuration "$BUILD_CONFIG" \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ONLY_ACTIVE_ARCH=NO \
+            build
+
+      - name: Package unsigned IPA
+        env:
+          BUILD_CONFIG: ${{ inputs.configuration || 'Release' }}
+        run: |
+          APP_PATH="$RUNNER_TEMP/DerivedData/Build/Products/${BUILD_CONFIG}-iphoneos/GramMusic.app"
+          if [[ ! -d "$APP_PATH" ]]; then
+            echo "::error::Expected app bundle not found at $APP_PATH"
+            ls -la "$RUNNER_TEMP/DerivedData/Build/Products/${BUILD_CONFIG}-iphoneos/" || true
+            exit 1
+          fi
+          rm -rf "$RUNNER_TEMP/ipa"
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$APP_PATH" "$RUNNER_TEMP/ipa/Payload/GramMusic.app"
+          rm -rf "$RUNNER_TEMP/ipa/Payload/GramMusic.app/_CodeSignature"
+          cd "$RUNNER_TEMP/ipa"
+          zip -qry "$GITHUB_WORKSPACE/GramMusic-unsigned.ipa" Payload
+          ls -lh "$GITHUB_WORKSPACE/GramMusic-unsigned.ipa"
+          shasum -a 256 "$GITHUB_WORKSPACE/GramMusic-unsigned.ipa"
+
+      - name: Clean temporary secrets
+        if: always()
+        run: rm -f Config/Secrets.xcconfig
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GramMusic-unsigned-ipa
+          path: GramMusic-unsigned.ipa
+          retention-days: 30
