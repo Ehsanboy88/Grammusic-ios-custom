@@ -57,6 +57,7 @@ struct NocturneAppShell: View {
     var prefersNativePlayerAccessory = true
     @Environment(PlayerEngine.self) private var player
     @Environment(TelegramService.self) private var telegram
+    @Environment(BotSyncService.self) private var botSync
     @Environment(AppSettings.self) private var settings
     @Environment(\.theme) private var theme
     @Environment(\.modelContext) private var modelContext
@@ -84,11 +85,15 @@ struct NocturneAppShell: View {
         selection = 4
     }
 
+    private var isShellOffline: Bool {
+        botSync.isConnected ? false : telegram.isOfflineStable
+    }
+
     private var feedbackClearance: CGFloat {
         let usesNative: Bool
         if #available(iOS 26.1, *) { usesNative = prefersNativePlayerAccessory } else { usesNative = false }
-        let dockIsVisible = (selection != 1 && player.current != nil) || (!usesNative && telegram.isOfflineStable)
-        let top = [dockIsVisible ? dockTop : nil, telegram.isOfflineStable ? offlineTop : nil].compactMap { $0 }.min()
+        let dockIsVisible = (selection != 1 && player.current != nil) || (!usesNative && isShellOffline)
+        let top = [dockIsVisible ? dockTop : nil, isShellOffline ? offlineTop : nil].compactMap { $0 }.min()
         return top.map { max(16, shellBottom - $0 + 12) } ?? 72
     }
     @AppStorage("n_hasSeenAITab") private var hasSeenAITab = false
@@ -101,24 +106,26 @@ struct NocturneAppShell: View {
                 TabView(selection: tabSelection) {
                     Tab("Channels", systemImage: "antenna.radiowaves.left.and.right", value: 0) {
                         NChannelsConnectView(onStartMixtrax: { selection = 1 })
-                            .modifier(NOfflineDock(onTopChange: { offlineTop = $0 }))
                     }
                     Tab("MIXTRAX", systemImage: "waveform.circle.fill", value: 1) {
                         NMixtraxView(onOpenChannels: { selection = 0 })
-                            .modifier(NOfflineDock(onTopChange: { offlineTop = $0 }))
                     }
-                    Tab("Library", systemImage: "books.vertical", value: 2) {
-                        NLibraryView(pendingPlayerSource: $pendingPlayerSource, onSearch: openSearch)
-                            .modifier(NOfflineDock(onTopChange: { offlineTop = $0 }))
+                    if !botSync.isConnected {
+                        Tab("Library", systemImage: "books.vertical", value: 2) {
+                            NLibraryView(pendingPlayerSource: $pendingPlayerSource, onSearch: openSearch)
+                                .modifier(NOfflineDock(onTopChange: { offlineTop = $0 }))
+                        }
                     }
                     Tab("Settings", systemImage: "gearshape", value: 3) {
                         NSettingsView()
                             .modifier(NOfflineDock(onTopChange: { offlineTop = $0 }))
                     }
-                    Tab("Search", systemImage: "magnifyingglass", value: 4,
-                        role: .search) {
-                        NSearchView(isTab: true, sharedInput: searchInput)
-                            .modifier(NOfflineDock(onTopChange: { offlineTop = $0 }))
+                    if !botSync.isConnected {
+                        Tab("Search", systemImage: "magnifyingglass", value: 4,
+                            role: .search) {
+                            NSearchView(isTab: true, sharedInput: searchInput)
+                                .modifier(NOfflineDock(onTopChange: { offlineTop = $0 }))
+                        }
                     }
                 }
                 .tabBarMinimizeBehavior(player.current == nil ? .never : .onScrollDown)
@@ -128,19 +135,23 @@ struct NocturneAppShell: View {
                 }
                 .environment(\.nUsesNativePlayerAccessory, true)
                 .environment(\.nMiniDockTop, [(player.current == nil || selection == 1) ? nil : dockTop,
-                    telegram.isOfflineStable ? offlineTop : nil].compactMap { $0 }.min())
+                    isShellOffline ? offlineTop : nil].compactMap { $0 }.min())
             } else {
                 TabView(selection: tabSelection) {
                     NChannelsConnectView(onStartMixtrax: { selection = 1 })
                         .tabItem { Label("Channels", systemImage: "antenna.radiowaves.left.and.right") }.tag(0)
                     NMixtraxView(onOpenChannels: { selection = 0 })
                         .tabItem { Label("MIXTRAX", systemImage: "waveform.circle.fill") }.tag(1)
-                    NLibraryView(pendingPlayerSource: $pendingPlayerSource, onSearch: openSearch).nMiniDock(onDockTopChange: { dockTop = $0 }) { showNowPlaying = true }
-                        .tabItem { Label("Library", systemImage: "books.vertical") }.tag(2)
+                    if !botSync.isConnected {
+                        NLibraryView(pendingPlayerSource: $pendingPlayerSource, onSearch: openSearch).nMiniDock(onDockTopChange: { dockTop = $0 }) { showNowPlaying = true }
+                            .tabItem { Label("Library", systemImage: "books.vertical") }.tag(2)
+                    }
                     NSettingsView().nMiniDock(onDockTopChange: { dockTop = $0 }) { showNowPlaying = true }
                         .tabItem { Label("Settings", systemImage: "gearshape") }.tag(3)
-                    NSearchView(isTab: true, sharedInput: searchInput).nMiniDock(onDockTopChange: { dockTop = $0 }) { showNowPlaying = true }
-                        .tabItem { Label("Search", systemImage: "magnifyingglass") }.tag(4)
+                    if !botSync.isConnected {
+                        NSearchView(isTab: true, sharedInput: searchInput).nMiniDock(onDockTopChange: { dockTop = $0 }) { showNowPlaying = true }
+                            .tabItem { Label("Search", systemImage: "magnifyingglass") }.tag(4)
+                    }
                 }
             }
         }
@@ -157,14 +168,14 @@ struct NocturneAppShell: View {
         .overlay(alignment: .top) { TopStatusBarShadow() }
         .nowPlayingPresentation(isPresented: $showNowPlaying, onOpenSource: { source in
             showNowPlaying = false
-            selection = 2
+            selection = botSync.isConnected ? 0 : 2
             pendingPlayerSource = source
         })
         // Playing a song updates the dock; browsing stays on the current screen.
         .actionFeedback(bottomClearance: feedbackClearance)
-        // One-time invitation to @GramMusicApp. The lookup is silent and only qualifies when
-        // Telegram actually says "not a member", so a failed check shows nothing at all.
+        // One-time invitation to @GramMusicApp. Only relevant for full TDLib sessions.
         .task(id: telegram.connectionState) {
+            guard !botSync.isConnected else { return }
             guard !telegram.hasSeenCommunityPrompt, telegram.communityMembership != .member else { return }
             await telegram.refreshCommunityMembership()
             guard telegram.shouldShowCommunityPrompt, !showNowPlaying else { return }
@@ -187,19 +198,24 @@ struct NocturneAppShell: View {
 private struct NMiniDock: ViewModifier {
     @Environment(PlayerEngine.self) private var player
     @Environment(TelegramService.self) private var telegram
+    @Environment(BotSyncService.self) private var botSync
     let onExpand: () -> Void
     var onDockTopChange: ((CGFloat?) -> Void)?
     @State private var dockTop: CGFloat?
     @State private var dockHeight: CGFloat?
 
+    private var showOffline: Bool {
+        botSync.isConnected ? false : telegram.isOfflineStable
+    }
+
     func body(content: Content) -> some View {
         content
-            .environment(\.nMiniDockTop, player.current != nil || telegram.isOfflineStable ? dockTop : nil)
-            .environment(\.nMiniDockHeight, player.current != nil || telegram.isOfflineStable ? dockHeight : nil)
+            .environment(\.nMiniDockTop, player.current != nil || showOffline ? dockTop : nil)
+            .environment(\.nMiniDockHeight, player.current != nil || showOffline ? dockHeight : nil)
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                if telegram.isOfflineStable || player.current != nil {
+                if showOffline || player.current != nil {
                     VStack(spacing: 6) {
-                        if telegram.isOfflineStable { OfflineBar() }
+                        if showOffline { OfflineBar() }
                         if player.current != nil {
                             NMiniPlayer(onExpand: onExpand)
                                 // Slides down off the bottom when playback stops, fades in on first play.
@@ -216,8 +232,8 @@ private struct NMiniDock: ViewModifier {
                 }
             }
             .animation(.spring(response: 0.45, dampingFraction: 0.82), value: player.current == nil)
-            .animation(.snappy, value: telegram.isOfflineStable)
-            .onChange(of: player.current == nil && !telegram.isOfflineStable) { _, empty in
+            .animation(.snappy, value: showOffline)
+            .onChange(of: player.current == nil && !showOffline) { _, empty in
                 if empty { onDockTopChange?(nil) }
             }
     }
@@ -270,18 +286,15 @@ extension View {
 private struct PlaybackErrorBannerModifier: ViewModifier {
     @Environment(PlayerEngine.self) private var player
     @Environment(TelegramService.self) private var telegram
+    @Environment(BotSyncService.self) private var botSync
     @Environment(\.theme) private var theme
 
-    /// Three sources, in priority order, and the order matters: a real playback failure outranks a
-    /// failed action, which outranks a failed download. Downloads come last and are styled as a
-    /// *notice* — a background download dying says nothing about the music currently playing, and
-    /// dressing it as a playback error (which is what happened when downloads wrote `lastError`)
-    /// made a healthy player look broken.
     private var active: (text: String, icon: String, isInfo: Bool)? {
         if let error = player.lastError {
             return (error, player.lastErrorIsInfo ? "info.circle.fill" : "exclamationmark.triangle.fill",
                     player.lastErrorIsInfo)
         }
+        guard !botSync.isConnected else { return nil }
         if let error = telegram.lastError {
             return (error, "exclamationmark.triangle.fill", false)
         }

@@ -6,6 +6,7 @@ struct NSettingsView: View {
     @Environment(\.theme) private var theme
     @Environment(AppSettings.self) private var settings
     @Environment(TelegramService.self) private var telegram
+    @Environment(BotSyncService.self) private var botSync
     @Environment(PlayerEngine.self) private var player
     @Environment(ImportStore.self) private var importStore
 
@@ -36,15 +37,19 @@ struct NSettingsView: View {
                 logout
             }
             .padding(.horizontal, 16)
-            .nMiniPlayerClearance(player.current != nil, offline: telegram.isOfflineStable, base: 24)
+            .nMiniPlayerClearance(player.current != nil, offline: botSync.isConnected ? false : telegram.isOfflineStable, base: 24)
         }
         .background(ScreenBackground())
         .modifier(NScrollDockViewport())
         .task {
-            await telegram.loadAccount()
-            cacheBytes = await telegram.calculateTotalCacheBytes()
-            cacheBudgetGB = max(1, Int(telegram.audioCache.budget / (1024 * 1024 * 1024)))
-            await telegram.refreshCommunityMembership()
+            if !botSync.isConnected {
+                await telegram.loadAccount()
+                cacheBytes = await telegram.calculateTotalCacheBytes()
+                cacheBudgetGB = max(1, Int(telegram.audioCache.budget / (1024 * 1024 * 1024)))
+                await telegram.refreshCommunityMembership()
+            } else {
+                cacheBytes = botSync.offlineStorageBytes
+            }
         }
         .onAppear { AnalyticsService.logOpenSettings() }
         .sheet(isPresented: $showHiddenSongs) { NHiddenSongsView() }

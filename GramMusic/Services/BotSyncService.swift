@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Network
 import Observation
@@ -39,6 +40,8 @@ final class BotSyncService {
     private static let usernameKey = "n_tg_bot_username"
     private static let botNameKey = "n_tg_bot_name"
     private static let offsetKey = "n_tg_bot_offset"
+    private static let autoSaveKey = "n_tg_bot_auto_save_offline"
+    static let localChannelId: Int64 = -999_999_001
 
     private(set) var isConnected: Bool = false
     private(set) var botUsername: String = ""
@@ -46,6 +49,13 @@ final class BotSyncService {
     private(set) var channels: [BotChannel] = []
     private(set) var tracks: [AudioTrack] = []
     private(set) var downloadedUniqueIds: Set<String> = []
+    private(set) var offlineStorageBytes: Int64 = 0
+
+    var autoSaveOffline: Bool = UserDefaults.standard.object(forKey: autoSaveKey) as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(autoSaveOffline, forKey: Self.autoSaveKey)
+        }
+    }
 
     private(set) var isSyncing: Bool = false
     private(set) var isDownloadingAll: Bool = false
@@ -57,6 +67,7 @@ final class BotSyncService {
     @ObservationIgnored private var botToken: String = ""
     @ObservationIgnored private var updateOffset: Int64 = 0
     @ObservationIgnored private var activeDownloads: [String: Task<URL, Error>] = [:]
+    @ObservationIgnored private var downloadBatchCancelled: Bool = false
     @ObservationIgnored nonisolated(unsafe) private var prefetchTask: Task<Void, Never>?
     @ObservationIgnored nonisolated(unsafe) private let pathMonitor = NWPathMonitor()
     @ObservationIgnored private let pathQueue = DispatchQueue(label: "grammusic.botsync.network")
@@ -154,6 +165,180 @@ final class BotSyncService {
             return true
         }
         return false
+    }
+
+    var formattedStorageSize: String {
+        ByteCountFormatter.string(fromByteCount: offlineStorageBytes, countStyle: .file)
+    }
+
+    var duplicateTrackCount: Int {
+        var seen = Set<String>()
+        var count = 0
+        for track in tracks {
+            let key = Self.duplicateKey(for: track)
+            if !seen.insert(key).inserted {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    func removeDuplicates() -> Int {
+        var bestByKey: [String: AudioTrack] = [:]
+        var orderedKeys: [String] = []
+        var removedTracks: [AudioTrack] = []
+
+        for track in tracks {
+            let key = Self.duplicateKey(for: track)
+            if let existing = bestByKey[key] {
+                let keepNew = isDownloaded(track) && !isDownloaded(existing)
+                if keepNew {
+                    removedTracks.append(existing)
+                    bestByKey[key] = track
+                } else {
+                    removedTracks.append(track)
+                }
+            } else {
+                bestByKey[key] = track
+                orderedKeys.append(key)
+            }
+        }
+
+        guard !removedTracks.isEmpty else { return 0 }
+        let keptIds = Set(bestByKey.values.map(\.remoteUniqueId))
+        for dup in removedTracks where !keptIds.contains(dup.remoteUniqueId) {
+            if let url = existingAudioURL(forUniqueId: dup.remoteUniqueId) {
+                try? FileManager.default.removeItem(at: url)
+            }
+            downloadedUniqueIds.remove(dup.remoteUniqueId)
+        }
+        tracks = orderedKeys.compactMap { bestByKey[$0] }
+        persistLibrary()
+        scanDownloadedFiles()
+        lastSyncMessage = "Removed \(removedTracks.count) duplicate \(removedTracks.count == 1 ? "track" : "tracks")."
+        return removedTracks.count
+    }
+
+    func deleteLocalCopy(for track: AudioTrack) {
+        guard !track.remoteUniqueId.hasPrefix("bot:local:") else { return }
+        if let url = existingAudioURL(forUniqueId: track.remoteUniqueId) {
+            try? FileManager.default.removeItem(at: url)
+        }
+        downloadedUniqueIds.remove(track.remoteUniqueId)
+        recomputeStorageBytes()
+    }
+
+    func deleteTrack(_ track: AudioTrack) {
+        if let url = existingAudioURL(forUniqueId: track.remoteUniqueId) {
+            try? FileManager.default.removeItem(at: url)
+        }
+        downloadedUniqueIds.remove(track.remoteUniqueId)
+        tracks.removeAll { $0.remoteUniqueId == track.remoteUniqueId }
+        if !tracks.contains(where: { $0.chatId == track.chatId }) {
+            channels.removeAll { $0.id == track.chatId }
+        }
+        persistLibrary()
+        recomputeStorageBytes()
+    }
+
+    func cancelDownloads() {
+        downloadBatchCancelled = true
+        prefetchTask?.cancel()
+        prefetchTask = nil
+    }
+
+    /// Import MP3 / M4A / FLAC / WAV / AAC audio directly from the iPhone Files app.
+    /// Bypasses Telegram's 20 MB Bot API limit and stays 100% offline forever.
+    func importLocalFiles(urls: [URL]) async {
+        guard !urls.isEmpty else { return }
+        let localChannel = BotChannel(
+            id: Self.localChannelId,
+            title: "On This iPhone",
+            username: nil,
+            kindLabel: "Local Files",
+            isSelected: true
+        )
+        var importedCount = 0
+        var existingIds = Set(tracks.map(\.remoteUniqueId))
+
+        for url in urls {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer {
+                if scoped { url.stopAccessingSecurityScopedResource() }
+            }
+
+            let extRaw = url.pathExtension.lowercased()
+            let ext = ["mp3", "m4a", "flac", "wav", "aac", "alac", "aiff", "ogg"].contains(extRaw) ? extRaw : "mp3"
+            let rawName = url.deletingPathExtension().lastPathComponent
+            let cleanName = rawName.replacingOccurrences(of: "_", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            let fileSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
+            let uid = "bot:local:\(Self.stableHash("\(rawName)|\(fileSize)"))"
+            if existingIds.contains(uid) { continue }
+
+            let dest = audioDir.appendingPathComponent("\(Self.safeFileKey(uid)).\(ext)")
+            do {
+                if FileManager.default.fileExists(atPath: dest.path) {
+                    try FileManager.default.removeItem(at: dest)
+                }
+                try FileManager.default.copyItem(at: url, to: dest)
+            } catch {
+                continue
+            }
+
+            var title = cleanName.isEmpty ? "Imported Audio" : cleanName
+            var performer = "On This iPhone"
+            var durationSeconds = 0
+            var artwork: Data?
+
+            let asset = AVURLAsset(url: dest)
+            if let dur = try? await asset.load(.duration), dur.seconds.isFinite, dur.seconds > 0 {
+                durationSeconds = Int(dur.seconds.rounded())
+            }
+            if let metadata = try? await asset.load(.commonMetadata) {
+                for item in metadata {
+                    switch item.commonKey {
+                    case .commonKeyTitle:
+                        if let v = try? await item.load(.stringValue), !v.isEmpty { title = v }
+                    case .commonKeyArtist:
+                        if let v = try? await item.load(.stringValue), !v.isEmpty { performer = v }
+                    case .commonKeyArtwork:
+                        if let d = try? await item.load(.dataValue), d.count <= 350_000 { artwork = d }
+                    default:
+                        break
+                    }
+                }
+            }
+
+            let track = AudioTrack(
+                chatId: Self.localChannelId,
+                messageId: Int64(Date().timeIntervalSince1970 * 1000) + Int64(importedCount),
+                fileId: -2,
+                remoteUniqueId: uid,
+                remoteFileId: "",
+                title: title,
+                performer: performer,
+                duration: durationSeconds,
+                date: Int(Date().timeIntervalSince1970),
+                fileName: url.lastPathComponent,
+                mimeType: "audio/\(ext == "mp3" ? "mpeg" : ext)",
+                artworkData: artwork
+            )
+
+            upsertChannel(localChannel)
+            tracks.insert(track, at: 0)
+            existingIds.insert(uid)
+            downloadedUniqueIds.insert(uid)
+            importedCount += 1
+        }
+
+        if importedCount > 0 {
+            tracks.sort { ($0.date ?? 0) > ($1.date ?? 0) }
+            persistLibrary()
+            recomputeStorageBytes()
+            lastSyncMessage = "Imported \(importedCount) local \(importedCount == 1 ? "track" : "tracks") · ready offline."
+        } else {
+            lastSyncMessage = "No new audio files imported (duplicates or unreadable files skipped)."
+        }
     }
 
     func autoplayCandidates(excluding: Set<String>) -> [AudioTrack] {
@@ -360,6 +545,13 @@ final class BotSyncService {
             } else {
                 lastSyncMessage = "Up to date · \(tracks.count) tracks ready."
             }
+
+            if autoSaveOffline && !isOffline {
+                let missing = selectedTracks.filter { !isDownloaded($0) }
+                if !missing.isEmpty {
+                    Task { await self.saveOffline(tracks: missing) }
+                }
+            }
         } catch {
             lastError = error.localizedDescription
         }
@@ -422,6 +614,7 @@ final class BotSyncService {
             let url = try await task.value
             activeDownloads.removeValue(forKey: track.remoteUniqueId)
             downloadedUniqueIds.insert(track.remoteUniqueId)
+            recomputeStorageBytes()
             return url
         } catch {
             activeDownloads.removeValue(forKey: track.remoteUniqueId)
@@ -442,13 +635,13 @@ final class BotSyncService {
         let targets = targetList.filter { $0.isBotTrack && !isDownloaded($0) }
         guard !targets.isEmpty, !isDownloadingAll else { return }
         isDownloadingAll = true
+        downloadBatchCancelled = false
         lastError = nil
         var okCount = 0
         var failCount = 0
 
         for (index, track) in targets.enumerated() {
-            if isOffline {
-                failCount += (targets.count - index)
+            if isOffline || downloadBatchCancelled {
                 break
             }
             downloadAllProgress = "\(index + 1) / \(targets.count)"
@@ -460,9 +653,14 @@ final class BotSyncService {
             }
         }
 
+        let wasCancelled = downloadBatchCancelled
+        downloadBatchCancelled = false
         isDownloadingAll = false
         downloadAllProgress = ""
-        if failCount == 0 {
+        recomputeStorageBytes()
+        if wasCancelled {
+            lastSyncMessage = "Download paused · \(okCount) saved offline so far."
+        } else if failCount == 0 {
             lastSyncMessage = "Saved \(okCount) tracks offline."
         } else {
             lastSyncMessage = "Saved \(okCount) offline (\(failCount) failed or >20 MB)."
@@ -627,6 +825,38 @@ final class BotSyncService {
                 downloadedUniqueIds.insert(track.remoteUniqueId)
             }
         }
+        recomputeStorageBytes()
+    }
+
+    private func recomputeStorageBytes() {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(at: audioDir, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) else {
+            offlineStorageBytes = 0
+            return
+        }
+        var total: Int64 = 0
+        for item in items {
+            if let size = (try? item.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
+                total += Int64(size)
+            }
+        }
+        offlineStorageBytes = total
+    }
+
+    private static func duplicateKey(for track: AudioTrack) -> String {
+        let normTitle = track.displayTitle.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let normArtist = track.displaySubtitle.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let durBucket = track.duration > 0 ? track.duration / 4 : 0
+        return "\(normTitle)|\(normArtist)|\(durBucket)"
+    }
+
+    private static func stableHash(_ input: String) -> String {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in input.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 1_099_511_628_211
+        }
+        return String(hash, radix: 16)
     }
 
     private func existingAudioURL(forUniqueId uniqueId: String) -> URL? {

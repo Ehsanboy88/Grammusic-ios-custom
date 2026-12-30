@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Screen 1 (after Telegram login): Telegram connection status + multi-channel picker
 /// with a direct launch button into non-stop MIXTRAX mode.
@@ -17,6 +18,7 @@ struct NChannelsConnectView: View {
     @State private var loadingChannelTitle = ""
     @State private var loadError: String?
     @State private var showDisconnectConfirm = false
+    @State private var showFileImporter = false
 
     private var filteredBotChannels: [BotChannel] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -120,10 +122,20 @@ struct NChannelsConnectView: View {
                 Button("Disconnect Bot & Clear Cache", role: .destructive) {
                     player.stop()
                     botSync.disconnect()
+                    telegram.bootstrap()
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
                 Text("This removes the bot token and locally downloaded bot tracks from this iPhone.")
+            }
+            .fileImporter(
+                isPresented: $showFileImporter,
+                allowedContentTypes: [.audio, .mp3, .mpeg4Audio, .wav, .aiff],
+                allowsMultipleSelection: true
+            ) { result in
+                if case .success(let urls) = result {
+                    Task { await botSync.importLocalFiles(urls: urls) }
+                }
             }
         }
     }
@@ -199,12 +211,16 @@ struct NChannelsConnectView: View {
                 .disabled(botSync.isSyncing || botSync.isOffline)
 
                 Button {
-                    Task { await botSync.downloadAllSelected() }
+                    if botSync.isDownloadingAll {
+                        botSync.cancelDownloads()
+                    } else {
+                        Task { await botSync.downloadAllSelected() }
+                    }
                 } label: {
                     HStack(spacing: 6) {
                         if botSync.isDownloadingAll {
                             ProgressView().controlSize(.small)
-                            Text(botSync.downloadAllProgress)
+                            Text("Stop \(botSync.downloadAllProgress)")
                         } else if botSync.selectedTracks.count > 0 && botSync.selectedDownloadedCount == botSync.selectedTracks.count {
                             Image(systemName: "checkmark.circle.fill")
                                 .foregroundStyle(.green)
@@ -215,14 +231,58 @@ struct NChannelsConnectView: View {
                         }
                     }
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(theme.text)
+                    .foregroundStyle(botSync.isDownloadingAll ? .orange : theme.text)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 10)
                     .background(theme.elev2, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .disabled(botSync.isDownloadingAll || botSync.isOffline || botSync.selectedTracks.isEmpty || botSync.selectedDownloadedCount == botSync.selectedTracks.count)
+                .disabled(!botSync.isDownloadingAll && (botSync.isOffline || botSync.selectedTracks.isEmpty || botSync.selectedDownloadedCount == botSync.selectedTracks.count))
             }
+
+            HStack(spacing: 10) {
+                Button {
+                    showFileImporter = true
+                } label: {
+                    Label("Import Files", systemImage: "folder.badge.plus")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(theme.text)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(theme.elev2, in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                if botSync.duplicateTrackCount > 0 {
+                    Button {
+                        _ = botSync.removeDuplicates()
+                    } label: {
+                        Label("Clean \(botSync.duplicateTrackCount) Dup", systemImage: "sparkles")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.cyan)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(Color.cyan.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Spacer()
+
+                Text(botSync.formattedStorageSize)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(theme.text2)
+            }
+
+            Toggle(isOn: Binding(
+                get: { botSync.autoSaveOffline },
+                set: { botSync.autoSaveOffline = $0 }
+            )) {
+                Text("Auto-Save New Songs Offline")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(theme.text2)
+            }
+            .tint(.green)
 
             if let msg = botSync.lastSyncMessage {
                 Text(msg)

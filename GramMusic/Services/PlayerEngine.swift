@@ -219,6 +219,51 @@ final class PlayerEngine {
     private(set) var mixtraxIncomingTrack: AudioTrack?
     private(set) var mixtraxSecondsToMix: Double?
 
+    // MARK: Sleep Timer (with smooth 10-second fade-out)
+    private(set) var sleepTimerSecondsLeft: Int?
+    private(set) var selectedSleepMinutes: Int = 0
+    @ObservationIgnored nonisolated(unsafe) private var sleepTimerTask: Task<Void, Never>?
+
+    func setSleepTimer(minutes: Int) {
+        sleepTimerTask?.cancel()
+        sleepTimerTask = nil
+        selectedSleepMinutes = max(0, minutes)
+        player.volume = isMixtraxCrossfading ? player.volume : 1.0
+        guard minutes > 0 else {
+            sleepTimerSecondsLeft = nil
+            return
+        }
+        let totalSeconds = minutes * 60
+        sleepTimerSecondsLeft = totalSeconds
+        sleepTimerTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var remaining = totalSeconds
+            while remaining > 0 && !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled else { return }
+                remaining -= 1
+                self.sleepTimerSecondsLeft = remaining
+                if remaining <= 10 {
+                    let fade = Float(max(0, Double(remaining) / 10.0))
+                    if !self.isMixtraxCrossfading {
+                        self.player.volume = fade
+                    } else {
+                        self.player.volume *= fade
+                        self.deckB.volume *= fade
+                    }
+                }
+            }
+            guard !Task.isCancelled else { return }
+            self.sleepTimerTask = nil
+            self.sleepTimerSecondsLeft = nil
+            self.selectedSleepMinutes = 0
+            self.cancelMixtraxTransition()
+            self.pause()
+            self.player.volume = 1.0
+            self.deckB.volume = 0
+        }
+    }
+
     @ObservationIgnored nonisolated(unsafe) private var player = AVPlayer()
     @ObservationIgnored nonisolated(unsafe) private var deckB = AVPlayer()
     @ObservationIgnored nonisolated(unsafe) private var mixtraxCrossfadeTask: Task<Void, Never>?

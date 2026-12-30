@@ -25,6 +25,7 @@ struct NMixtraxView: View {
     }
 
     private let fadeChoices: [Double] = [4, 8, 12, 16]
+    private let sleepChoices: [Int] = [0, 15, 30, 45, 60]
 
     var body: some View {
         NavigationStack {
@@ -382,6 +383,38 @@ struct NMixtraxView: View {
                     .foregroundStyle(theme.text)
             }
             .tint(theme.accentColor)
+
+            Divider().overlay(theme.hairline)
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Sleep Timer")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(theme.text2)
+                    Spacer()
+                    if let left = player.sleepTimerSecondsLeft {
+                        Text("Fades out in \(formatTime(Double(left)))")
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(.cyan)
+                    }
+                }
+                HStack(spacing: 6) {
+                    ForEach(sleepChoices, id: \.self) { mins in
+                        let active = player.selectedSleepMinutes == mins
+                        Button {
+                            player.setSleepTimer(minutes: mins)
+                        } label: {
+                            Text(mins == 0 ? "Off" : "\(mins)m")
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(active ? .white : theme.text)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 34)
+                                .background(active ? theme.accentColor : theme.elev2, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
         }
         .padding(16)
         .background(theme.elev, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
@@ -402,22 +435,25 @@ struct NMixtraxView: View {
                 Spacer()
                 if botSync.isConnected && !botSync.isOffline && !pendingBotQueueTracks.isEmpty {
                     Button {
-                        Task { await botSync.saveOffline(tracks: pendingBotQueueTracks) }
+                        if botSync.isDownloadingAll {
+                            botSync.cancelDownloads()
+                        } else {
+                            Task { await botSync.saveOffline(tracks: pendingBotQueueTracks) }
+                        }
                     } label: {
                         HStack(spacing: 4) {
                             if botSync.isDownloadingAll {
                                 ProgressView().controlSize(.mini)
-                                Text(botSync.downloadAllProgress)
+                                Text("Stop \(botSync.downloadAllProgress)")
                             } else {
                                 Image(systemName: "arrow.down.circle")
                                 Text("Save \(pendingBotQueueTracks.count) Offline")
                             }
                         }
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.cyan)
+                        .foregroundStyle(botSync.isDownloadingAll ? .orange : .cyan)
                     }
                     .buttonStyle(.plain)
-                    .disabled(botSync.isDownloadingAll)
                 } else {
                     let offlineReady = player.entries.filter { isTrackSavedOffline($0.track) }.count
                     Text("\(offlineReady)/\(player.entries.count) offline")
@@ -473,6 +509,28 @@ struct NMixtraxView: View {
                         )
                     }
                     .buttonStyle(.plain)
+                    .contextMenu {
+                        if entry.track.isBotTrack {
+                            if !botSync.isDownloaded(entry.track) && !botSync.isOffline {
+                                Button {
+                                    Task { _ = try? await botSync.localFile(for: entry.track) }
+                                } label: {
+                                    Label("Save Offline", systemImage: "arrow.down.circle")
+                                }
+                            } else if botSync.isDownloaded(entry.track) && !entry.track.remoteUniqueId.hasPrefix("bot:local:") {
+                                Button {
+                                    botSync.deleteLocalCopy(for: entry.track)
+                                } label: {
+                                    Label("Remove Offline Copy", systemImage: "arrow.down.circle.badge.xmark")
+                                }
+                            }
+                            Button(role: .destructive) {
+                                botSync.deleteTrack(entry.track)
+                            } label: {
+                                Label("Delete Track", systemImage: "trash")
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -159,18 +159,24 @@ struct GramMusicApp: App {
                     handleURL(url)
                 }
                 .task {
-                    telegram.bootstrap()
-                    telegram.syncRecentlyPlayedToWidget()
+                    if !botSync.isConnected {
+                        telegram.bootstrap()
+                        telegram.syncRecentlyPlayedToWidget()
+                    }
                 }
                 .onChange(of: scenePhase) { _, newPhase in
                     switch newPhase {
                     case .active:
-                        telegram.syncRecentlyPlayedToWidget()
+                        if !botSync.isConnected {
+                            telegram.syncRecentlyPlayedToWidget()
+                        }
                     case .inactive, .background:
                         // Both of these are written on a trailing debounce while the app runs, so
                         // going away is the moment they have to actually hit disk. `flushPlayCounts`
                         // documented this as its backgrounding path but nothing ever called it.
-                        telegram.flushPlayCounts()
+                        if !botSync.isConnected {
+                            telegram.flushPlayCounts()
+                        }
                         player.flushState()
                     @unknown default:
                         break
