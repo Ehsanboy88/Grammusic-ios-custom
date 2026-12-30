@@ -10,6 +10,8 @@ struct NChannelsConnectView: View {
     @Environment(BotSyncService.self) private var botSync
     @Environment(ImportStore.self) private var importStore
     @Environment(PlayerEngine.self) private var player
+    @Environment(MixtraxLibraryStore.self) private var library
+    @Environment(MixtraxAudioAnalyzer.self) private var analyzer
 
     var onStartMixtrax: () -> Void = {}
 
@@ -20,6 +22,9 @@ struct NChannelsConnectView: View {
     @State private var loadError: String?
     @State private var showDisconnectConfirm = false
     @State private var showFileImporter = false
+    @State private var showCreatePlaylistAlert = false
+    @State private var newPlaylistName = ""
+    @State private var statusBanner: String?
 
     private var filteredBotChannels: [BotChannel] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -70,6 +75,7 @@ struct NChannelsConnectView: View {
                         VStack(spacing: 16) {
                             if botSync.isConnected {
                                 botConnectionCard
+                                smartMixesStrip
                                 botControlsRow
 
                                 if filteredBotChannels.isEmpty {
@@ -128,6 +134,16 @@ struct NChannelsConnectView: View {
                 Button("Cancel", role: .cancel) {}
             } message: {
                 Text("This removes the bot token and locally downloaded bot tracks from this iPhone.")
+            }
+            .alert("New Playlist", isPresented: $showCreatePlaylistAlert) {
+                TextField("Playlist name", text: $newPlaylistName)
+                Button("Create") {
+                    library.createPlaylist(name: newPlaylistName)
+                    newPlaylistName = ""
+                }
+                Button("Cancel", role: .cancel) { newPlaylistName = "" }
+            } message: {
+                Text("Add songs to this playlist from the MIXTRAX queue.")
             }
             .background(
                 NLocalAudioPickerBridge(isPresented: $showFileImporter) { urls in
@@ -277,9 +293,48 @@ struct NChannelsConnectView: View {
 
                 Spacer()
 
-                Text(botSync.formattedStorageSize)
-                    .font(.caption.monospacedDigit())
+                Menu {
+                    Text("Offline Cache Limit")
+                    ForEach([0, 1, 2, 5, 10], id: \.self) { gb in
+                        Button {
+                            library.cacheLimitGB = gb
+                            if gb > 0 {
+                                let removed = library.pruneOldestOfflineFiles(botSync: botSync, limitGB: gb)
+                                statusBanner = removed > 0 ? "Pruned \(removed) older cached files." : "Cache limit set to \(gb) GB."
+                            } else {
+                                statusBanner = "Cache limit set to Unlimited."
+                            }
+                        } label: {
+                            HStack {
+                                Text(gb == 0 ? "Unlimited" : "\(gb) GB")
+                                if library.cacheLimitGB == gb { Image(systemName: "checkmark") }
+                            }
+                        }
+                    }
+                    Divider()
+                    Button {
+                        let cleaned = library.autoCleanAllNames(for: botSync.tracks)
+                        statusBanner = cleaned > 0 ? "Cleaned \(cleaned) messy track names." : "All track names already look clean."
+                    } label: {
+                        Label("Auto-Clean Track Names", systemImage: "textformat.abc")
+                    }
+                    if library.cacheLimitGB > 0 {
+                        Button(role: .destructive) {
+                            let removed = library.pruneOldestOfflineFiles(botSync: botSync)
+                            statusBanner = removed > 0 ? "Freed \(removed) old cached tracks." : "Already within \(library.cacheLimitGB) GB limit."
+                        } label: {
+                            Label("Clean Old Cache Now", systemImage: "trash")
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "internaldrive")
+                            .font(.caption2)
+                        Text(library.cacheLimitGB > 0 ? "\(botSync.formattedStorageSize) / \(library.cacheLimitGB)G" : botSync.formattedStorageSize)
+                            .font(.caption.monospacedDigit())
+                    }
                     .foregroundStyle(theme.text2)
+                }
             }
 
             Toggle(isOn: Binding(
@@ -292,6 +347,11 @@ struct NChannelsConnectView: View {
             }
             .tint(.green)
 
+            if let banner = statusBanner {
+                Text(banner)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.cyan)
+            }
             if let msg = botSync.lastSyncMessage {
                 Text(msg)
                     .font(.caption)
@@ -309,6 +369,115 @@ struct NChannelsConnectView: View {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .stroke(theme.hairline, lineWidth: 0.75)
         )
+    }
+
+    // MARK: - Smart Mixes & Custom Playlists Strip
+
+    private var smartMixesStrip: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Smart Mixes & Playlists")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(theme.text)
+                Spacer()
+                Button {
+                    newPlaylistName = ""
+                    showCreatePlaylistAlert = true
+                } label: {
+                    Label("New", systemImage: "plus")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.cyan)
+                }
+                .buttonStyle(.plain)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    let likedTracks = botSync.tracks.filter { library.isLiked($0) && (!botSync.isOffline || botSync.isDownloaded($0)) }
+                    Button {
+                        guard !likedTracks.isEmpty else {
+                            statusBanner = "Tap ♥ on any song in MIXTRAX to build Favorites."
+                            return
+                        }
+                        launchSmartMix(tracks: likedTracks, context: "Favorites MIXTRAX")
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "heart.fill").foregroundStyle(.pink)
+                            Text("Favorites (\(likedTracks.count))")
+                        }
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(theme.text)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(theme.elev, in: Capsule())
+                        .overlay(Capsule().stroke(Color.pink.opacity(0.35), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+
+                    let recentTracks = botSync.tracks
+                        .filter { (library.lastPlayedAt[$0.remoteUniqueId] ?? 0) > 0 && (!botSync.isOffline || botSync.isDownloaded($0)) }
+                        .sorted { (library.lastPlayedAt[$0.remoteUniqueId] ?? 0) > (library.lastPlayedAt[$1.remoteUniqueId] ?? 0) }
+                    Button {
+                        guard !recentTracks.isEmpty else {
+                            statusBanner = "Songs you play will appear here automatically."
+                            return
+                        }
+                        launchSmartMix(tracks: recentTracks, context: "Recently Played")
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "clock.arrow.circlepath").foregroundStyle(.cyan)
+                            Text("Recent (\(recentTracks.count))")
+                        }
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(theme.text)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(theme.elev, in: Capsule())
+                        .overlay(Capsule().stroke(theme.hairline, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+
+                    ForEach(library.playlists) { playlist in
+                        let plTracks = library.tracks(in: playlist, from: botSync.tracks)
+                            .filter { !botSync.isOffline || botSync.isDownloaded($0) }
+                        Button {
+                            guard !plTracks.isEmpty else {
+                                statusBanner = "\"\(playlist.name)\" is empty — add tracks from the MIXTRAX queue menu."
+                                return
+                            }
+                            launchSmartMix(tracks: plTracks, context: playlist.name)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "music.note.list").foregroundStyle(theme.accentColor)
+                                Text("\(playlist.name) (\(plTracks.count))")
+                            }
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(theme.text)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(theme.elev, in: Capsule())
+                            .overlay(Capsule().stroke(theme.hairline, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            Button(role: .destructive) {
+                                library.deletePlaylist(id: playlist.id)
+                            } label: {
+                                Label("Delete Playlist", systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func launchSmartMix(tracks: [AudioTrack], context: String) {
+        loadError = nil
+        statusBanner = nil
+        let ordered = player.mixtraxAutoBPMOrder ? analyzer.smartBPMOrder(tracks) : library.sort(tracks, analyzer: analyzer)
+        player.startMixtrax(tracks: ordered, context: context, shuffle: player.isShuffle && !player.mixtraxAutoBPMOrder)
+        onStartMixtrax()
     }
 
     private var botControlsRow: some View {
@@ -713,7 +882,8 @@ struct NChannelsConnectView: View {
                 return
             }
             loadError = nil
-            player.startMixtrax(tracks: offlinePool, context: "Offline MIXTRAX", shuffle: player.isShuffle)
+            let ordered = player.mixtraxAutoBPMOrder ? analyzer.smartBPMOrder(offlinePool) : library.sort(offlinePool, analyzer: analyzer)
+            player.startMixtrax(tracks: ordered, context: "Offline MIXTRAX", shuffle: player.isShuffle && !player.mixtraxAutoBPMOrder)
             onStartMixtrax()
             return
         }
@@ -727,8 +897,12 @@ struct NChannelsConnectView: View {
         let context = botSync.selectedChannels.count == 1
             ? botSync.selectedChannels[0].title
             : "MIXTRAX · \(botSync.selectedChannels.count) Sources"
-        player.startMixtrax(tracks: targets, context: context, shuffle: player.isShuffle)
-        botSync.schedulePrefetch(for: targets, limit: 8)
+        let ordered = player.mixtraxAutoBPMOrder ? analyzer.smartBPMOrder(targets) : library.sort(targets, analyzer: analyzer)
+        player.startMixtrax(tracks: ordered, context: context, shuffle: player.isShuffle && !player.mixtraxAutoBPMOrder)
+        botSync.schedulePrefetch(for: ordered, limit: 8)
+        analyzer.analyzeMissing(tracks: botSync.downloadedTracks) { track in
+            botSync.existingAudioURL(forUniqueId: track.remoteUniqueId)
+        }
         onStartMixtrax()
     }
 

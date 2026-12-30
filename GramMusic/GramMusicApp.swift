@@ -13,6 +13,9 @@ struct GramMusicApp: App {
 
     @State private var telegram: TelegramService
     @State private var botSync: BotSyncService
+    @State private var mixtraxLibrary: MixtraxLibraryStore
+    @State private var mixtraxAnalyzer: MixtraxAudioAnalyzer
+    @State private var mixtraxLyrics: MixtraxLyricsService
     @State private var player: PlayerEngine
     @State private var settings = AppSettings()         // Nocturne design system
     @State private var importStore: ImportStore         // imported-chats onboarding state
@@ -44,16 +47,33 @@ struct GramMusicApp: App {
         _telegram = State(initialValue: telegramService)
         let botSyncService = BotSyncService()
         _botSync = State(initialValue: botSyncService)
+        let libraryStore = MixtraxLibraryStore()
+        _mixtraxLibrary = State(initialValue: libraryStore)
+        let audioAnalyzer = MixtraxAudioAnalyzer()
+        _mixtraxAnalyzer = State(initialValue: audioAnalyzer)
+        let lyricsService = MixtraxLyricsService()
+        _mixtraxLyrics = State(initialValue: lyricsService)
         let engine = PlayerEngine(
             fileProvider: { track in
                 if track.isBotTrack {
-                    return try await botSyncService.localFile(for: track)
+                    let url = try await botSyncService.localFile(for: track)
+                    Task { @MainActor in
+                        if await audioAnalyzer.analyzeIfNeeded(track: track, fileURL: url) != nil {
+                            PlayerEngine.shared?.refreshDSPForCurrentTrack()
+                        }
+                    }
+                    return url
                 }
                 return try await telegramService.localFile(for: track)
             },
             itemProvider: { track in
                 if track.isBotTrack {
                     let url = try await botSyncService.localFile(for: track)
+                    Task { @MainActor in
+                        if await audioAnalyzer.analyzeIfNeeded(track: track, fileURL: url) != nil {
+                            PlayerEngine.shared?.refreshDSPForCurrentTrack()
+                        }
+                    }
                     return AVPlayerItem(url: url)
                 }
                 return try await telegramService.playerItem(for: track)
@@ -65,8 +85,18 @@ struct GramMusicApp: App {
                 return await telegramService.highResArtwork(for: track)
             }
         )
+        engine.normalizationGainProvider = { track in
+            audioAnalyzer.normalizationGainDB(for: track)
+        }
+        engine.onToggleLike = { track in
+            libraryStore.toggleLike(track)
+        }
+        engine.isTrackLikedProvider = { track in
+            libraryStore.isLiked(track)
+        }
         // Fires only once a track has genuinely been listened to — a skipped track is not recorded.
         engine.onTrackStarted = { track in
+            libraryStore.markPlayed(track)
             if !track.isBotTrack {
                 telegramService.recordRecent(track)
             }
@@ -152,6 +182,9 @@ struct GramMusicApp: App {
             NocturneRootView()
                 .environment(telegram)
                 .environment(botSync)
+                .environment(mixtraxLibrary)
+                .environment(mixtraxAnalyzer)
+                .environment(mixtraxLyrics)
                 .environment(player)
                 .environment(settings)
                 .environment(importStore)

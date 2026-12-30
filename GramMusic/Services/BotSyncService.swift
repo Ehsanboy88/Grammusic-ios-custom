@@ -899,7 +899,7 @@ final class BotSyncService {
         return String(hash, radix: 16)
     }
 
-    private func existingAudioURL(forUniqueId uniqueId: String) -> URL? {
+    func existingAudioURL(forUniqueId uniqueId: String) -> URL? {
         let key = Self.safeFileKey(uniqueId)
         for ext in ["mp3", "m4a", "flac", "wav", "aac", "alac", "aiff", "ogg"] {
             let candidate = audioDir.appendingPathComponent("\(key).\(ext)")

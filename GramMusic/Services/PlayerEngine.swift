@@ -100,10 +100,13 @@ final class PlayerEngine {
     @ObservationIgnored nonisolated(unsafe) private var sleepTask: Task<Void, Never>?
     private var isSeeking = false
 
-    // MARK: - Equalizer
+    // MARK: - Equalizer & Hi-Fi Audio DSP
     private static let eqEnabledKey = "n_eq_enabled"
     private static let eqPresetKey = "n_eq_preset"
     private static let eqGainsKey = "n_eq_gains"
+    private static let soundCheckKey = "n_sound_check_enabled"
+    private static let hiFiLimiterKey = "n_hifi_limiter_enabled"
+    private static let stereoWidthKey = "n_stereo_width"
 
     var isEqualizerEnabled: Bool = false {
         didSet {
@@ -121,13 +124,51 @@ final class PlayerEngine {
         }
     }
 
-    var equalizerGains: [Float] = [0, 0, 0, 0, 0] {
+    var equalizerGains: [Float] = EqualizerPreset.flat.gains {
         didSet {
             if let data = try? JSONEncoder().encode(equalizerGains) {
                 UserDefaults.standard.set(data, forKey: Self.eqGainsKey)
             }
             syncEqualizer()
         }
+    }
+
+    /// Apple-Music-style loudness normalization ("Sound Check").
+    var isSoundCheckEnabled: Bool = UserDefaults.standard.object(forKey: soundCheckKey) as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(isSoundCheckEnabled, forKey: Self.soundCheckKey)
+            syncEqualizer()
+        }
+    }
+
+    /// Continuous studio soft-knee limiter preventing EQ/bass clipping.
+    var isHiFiLimiterEnabled: Bool = UserDefaults.standard.object(forKey: hiFiLimiterKey) as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(isHiFiLimiterEnabled, forKey: Self.hiFiLimiterKey)
+            syncEqualizer()
+        }
+    }
+
+    /// Mid/Side stereo widening (1.0 = pure original, 1.08–1.25 = subtle spacious stage).
+    var stereoWidth: Float = {
+        let saved = UserDefaults.standard.float(forKey: stereoWidthKey)
+        return saved >= 1.0 ? min(1.35, saved) : 1.0
+    }() {
+        didSet {
+            UserDefaults.standard.set(stereoWidth, forKey: Self.stereoWidthKey)
+            syncEqualizer()
+        }
+    }
+
+    /// Optional per-track loudness normalization lookup (wired in `GramMusicApp` to `MixtraxAudioAnalyzer`).
+    var normalizationGainProvider: ((AudioTrack) -> Float)?
+    /// Optional lock-screen / steering-wheel favorite toggle handler.
+    var onToggleLike: ((AudioTrack) -> Void)?
+    var isTrackLikedProvider: ((AudioTrack) -> Bool)?
+
+    private func currentNormalizationDB(for track: AudioTrack?) -> Float {
+        guard isSoundCheckEnabled, let track else { return 0 }
+        return normalizationGainProvider?(track) ?? 0
     }
 
     /// Whether the current load has already been counted as a real "play" (so we record it once,
@@ -189,6 +230,8 @@ final class PlayerEngine {
     private static let mixtraxFadeKey = "n_mixtrax_fade"
     private static let mixtraxLengthKey = "n_mixtrax_length"
     private static let mixtraxSkipIntroKey = "n_mixtrax_skipIntro"
+    private static let mixtraxStyleKey = "n_mixtrax_transitionStyle"
+    private static let mixtraxAutoBPMKey = "n_mixtrax_autoBPM"
 
     var isMixtraxEnabled: Bool = UserDefaults.standard.bool(forKey: mixtraxEnabledKey) {
         didSet {
@@ -213,6 +256,15 @@ final class PlayerEngine {
     }
     var mixtraxSkipIntro: Bool = UserDefaults.standard.object(forKey: mixtraxSkipIntroKey) as? Bool ?? true {
         didSet { UserDefaults.standard.set(mixtraxSkipIntro, forKey: Self.mixtraxSkipIntroKey) }
+    }
+    var mixtraxTransitionStyle: MixtraxTransitionStyle = {
+        let raw = UserDefaults.standard.string(forKey: mixtraxStyleKey) ?? MixtraxTransitionStyle.crossfade.rawValue
+        return MixtraxTransitionStyle(rawValue: raw) ?? .crossfade
+    }() {
+        didSet { UserDefaults.standard.set(mixtraxTransitionStyle.rawValue, forKey: Self.mixtraxStyleKey) }
+    }
+    var mixtraxAutoBPMOrder: Bool = UserDefaults.standard.object(forKey: mixtraxAutoBPMKey) as? Bool ?? true {
+        didSet { UserDefaults.standard.set(mixtraxAutoBPMOrder, forKey: Self.mixtraxAutoBPMKey) }
     }
     private(set) var isMixtraxCrossfading = false
     private(set) var mixtraxProgress: Double = 0
@@ -399,7 +451,7 @@ final class PlayerEngine {
         var gains = preset.gains
         if let gainsData = UserDefaults.standard.data(forKey: Self.eqGainsKey),
            let savedGains = try? JSONDecoder().decode([Float].self, from: gainsData),
-           savedGains.count == 5 {
+           savedGains.count == EqualizerPreset.defaultFrequencies.count {
             gains = savedGains
         }
         self.isEqualizerEnabled = eqEnabled
@@ -462,7 +514,18 @@ final class PlayerEngine {
     }
 
     private func syncEqualizer() {
-        levelTap?.updateEqualizer(enabled: isEqualizerEnabled, gains: equalizerGains)
+        levelTap?.updateDSP(
+            eqEnabled: isEqualizerEnabled,
+            gains: equalizerGains,
+            normalizationDB: currentNormalizationDB(for: current),
+            stereoWidth: stereoWidth,
+            filterCutoffHz: 20000,
+            hiFiLimiter: isHiFiLimiterEnabled
+        )
+    }
+
+    func refreshDSPForCurrentTrack() {
+        syncEqualizer()
     }
 
     // MARK: - Queue editing
@@ -1313,7 +1376,15 @@ final class PlayerEngine {
         // Splice in a fresh level meter & equalizer processor for the new item, before it goes live.
         // Nothing above touches the player, so bailing out after this leaves no trace.
         let tap = AudioLevelTap()
-        await tap.install(on: item, eqEnabled: isEqualizerEnabled, gains: equalizerGains)
+        await tap.install(
+            on: item,
+            eqEnabled: isEqualizerEnabled,
+            gains: equalizerGains,
+            normalizationDB: currentNormalizationDB(for: current),
+            stereoWidth: stereoWidth,
+            filterCutoffHz: 20000,
+            hiFiLimiter: isHiFiLimiterEnabled
+        )
         guard loadToken == token, !Task.isCancelled else { return }
 
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
@@ -1666,6 +1737,9 @@ final class PlayerEngine {
             deckB.replaceCurrentItem(with: nil)
             deckB.volume = 0
             player.volume = 1.0
+            player.rate = isPlaying ? playbackRate : 0
+            player.currentItem?.audioTimePitchAlgorithm = .timeDomain
+            levelTap?.updateFilterCutoff(20000)
             isMixtraxCrossfading = false
             mixtraxProgress = 0
             mixtraxIncomingTrack = nil
@@ -1700,14 +1774,23 @@ final class PlayerEngine {
                 }
                 incomingItem.audioTimePitchAlgorithm = .timeDomain
                 let newTap = AudioLevelTap()
-                await newTap.install(on: incomingItem, eqEnabled: self.isEqualizerEnabled, gains: self.equalizerGains)
+                let style = self.mixtraxTransitionStyle
+                await newTap.install(
+                    on: incomingItem,
+                    eqEnabled: self.isEqualizerEnabled,
+                    gains: self.equalizerGains,
+                    normalizationDB: self.currentNormalizationDB(for: nextTrack),
+                    stereoWidth: self.stereoWidth,
+                    filterCutoffHz: style == .filterSweep ? 500 : 20000,
+                    hiFiLimiter: self.isHiFiLimiterEnabled
+                )
                 guard !Task.isCancelled, self.loadToken == token else {
                     self.cancelMixtraxTransition()
                     return
                 }
 
                 self.deckB.replaceCurrentItem(with: incomingItem)
-                self.deckB.volume = 0
+                self.deckB.volume = style == .cut ? 1.0 : 0
                 let cueStart = self.mixtraxRecommendedStart(for: nextTrack)
                 if cueStart > 0 {
                     await self.deckB.seek(to: CMTime(seconds: cueStart, preferredTimescale: 600))
@@ -1720,25 +1803,71 @@ final class PlayerEngine {
                 self.deckB.play()
                 if self.playbackRate != 1.0 { self.deckB.rate = self.playbackRate }
 
-                let steps = max(20, Int(fadeDuration / 0.05))
-                let stepMs = 50
-                for step in 1...steps {
-                    try await Task.sleep(for: .milliseconds(stepMs))
-                    guard !Task.isCancelled, self.loadToken == token else {
-                        self.cancelMixtraxTransition()
-                        return
+                if style == .cut {
+                    self.player.volume = 0
+                    self.deckB.volume = 1.0
+                    self.mixtraxProgress = 1.0
+                } else {
+                    let effectiveDuration: Double
+                    switch style {
+                    case .vinylBrake: effectiveDuration = min(2.4, max(1.2, fadeDuration * 0.4))
+                    case .echoOut: effectiveDuration = min(6.0, max(2.4, fadeDuration))
+                    default: effectiveDuration = fadeDuration
                     }
-                    // Wait cleanly if user paused mid-fade.
-                    while !self.isPlaying && !Task.isCancelled {
-                        try await Task.sleep(for: .milliseconds(100))
+                    if style == .vinylBrake {
+                        self.player.currentItem?.audioTimePitchAlgorithm = .varispeed
                     }
-                    let p = Double(step) / Double(steps)
-                    let angle = p * (.pi / 2.0)
-                    // Equal-power curve keeps perceived loudness steady throughout the blend.
-                    self.player.volume = Float(cos(angle))
-                    self.deckB.volume = Float(sin(angle))
-                    self.mixtraxProgress = p
+
+                    let steps = max(20, Int(effectiveDuration / 0.05))
+                    let stepMs = 50
+                    for step in 1...steps {
+                        try await Task.sleep(for: .milliseconds(stepMs))
+                        guard !Task.isCancelled, self.loadToken == token else {
+                            self.cancelMixtraxTransition()
+                            return
+                        }
+                        while !self.isPlaying && !Task.isCancelled {
+                            try await Task.sleep(for: .milliseconds(100))
+                        }
+                        let p = Double(step) / Double(steps)
+                        let angle = p * (.pi / 2.0)
+
+                        switch style {
+                        case .crossfade:
+                            self.player.volume = Float(cos(angle))
+                            self.deckB.volume = Float(sin(angle))
+                        case .echoOut:
+                            // Rhythmic decaying echo-out tail on Deck A while Deck B rises smoothly
+                            let decay = Float(pow(1.0 - p, 1.45))
+                            let pulse = Float(0.65 + 0.35 * abs(cos(p * .pi * 4.0)))
+                            self.player.volume = decay * pulse
+                            self.deckB.volume = Float(sin(angle))
+                        case .filterSweep:
+                            // Real low-pass filter sweep down on Deck A & up on Deck B
+                            let outCut = Float(20000.0 * pow(260.0 / 20000.0, p))
+                            let inCut = Float(480.0 * pow(20000.0 / 480.0, p))
+                            self.levelTap?.updateFilterCutoff(outCut)
+                            newTap.updateFilterCutoff(inCut)
+                            self.player.volume = Float(cos(angle))
+                            self.deckB.volume = Float(sin(angle))
+                        case .vinylBrake:
+                            // Pioneer turntable brake pitch-down then drop Deck B cleanly
+                            let targetRate = max(0.22, self.playbackRate * Float(1.0 - 0.78 * p * p))
+                            self.player.rate = targetRate
+                            self.player.volume = Float(max(0.0, 1.0 - p * 1.15))
+                            self.deckB.volume = p < 0.65 ? Float(p / 0.65) * 0.35 : Float(0.35 + 0.65 * ((p - 0.65) / 0.35))
+                        case .cut:
+                            self.player.volume = 0
+                            self.deckB.volume = 1.0
+                        }
+                        self.mixtraxProgress = p
+                    }
+                    newTap.updateFilterCutoff(20000)
                 }
+
+                // Restore outgoing deck pitch/filter/rate cleanly before reuse
+                self.player.currentItem?.audioTimePitchAlgorithm = .timeDomain
+                self.levelTap?.updateFilterCutoff(20000)
 
                 // Zero-glitch deck promotion: incoming Deck B becomes the primary player.
                 if let observer = self.timeObserver {
@@ -1749,6 +1878,7 @@ final class PlayerEngine {
                 self.player = self.deckB
                 self.deckB = outgoing
                 self.player.volume = 1.0
+                self.player.rate = self.isPlaying ? self.playbackRate : 0
                 self.deckB.pause()
                 self.deckB.replaceCurrentItem(with: nil)
                 self.deckB.volume = 0
@@ -1913,7 +2043,10 @@ final class PlayerEngine {
     private func configureAudioSession() {
         // Category only — declaring intent doesn't interrupt anyone. Activation is deferred.
         do {
-            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .default, policy: .longFormAudio)
+            try? session.setPreferredSampleRate(48000)
+            try? session.setPreferredIOBufferDuration(0.01)
         } catch {
             lastError = "Audio session error: \(error.localizedDescription)"
             lastErrorIsInfo = false
@@ -1993,6 +2126,13 @@ final class PlayerEngine {
             self.seek(to: e.positionTime)
             return .success
         }
+        center.likeCommand.localizedTitle = "Favorite"
+        center.likeCommand.addTarget { [weak self] _ in
+            guard let self, let track = self.current else { return .noActionableNowPlayingItem }
+            self.onToggleLike?(track)
+            center.likeCommand.isActive = self.isTrackLikedProvider?(track) ?? false
+            return .success
+        }
     }
 
     /// The decoded lock-screen cover, kept so the 2×/sec tick doesn't re-decode it. Keyed by
@@ -2035,6 +2175,7 @@ final class PlayerEngine {
             info[MPMediaItemPropertyArtwork] = artwork
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        MPRemoteCommandCenter.shared().likeCommand.isActive = isTrackLikedProvider?(track) ?? false
     }
 
     /// Position-only refresh for the 2×/sec time observer. Mutates the three values that actually

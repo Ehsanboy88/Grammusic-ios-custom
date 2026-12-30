@@ -1,23 +1,19 @@
 import SwiftUI
 
-/// Interactive 5-Band Equalizer & Sound Presets Sheet.
+/// Interactive 10-Band Hi-Fi Equalizer, Sound Check Normalization & Stereo Width Sheet.
 struct NEqualizerSheet: View {
     @Environment(\.theme) private var theme
     @Environment(\.dismiss) private var dismiss
     @Environment(PlayerEngine.self) private var player
 
-    private let bands: [EqualizerBand] = [
-        EqualizerBand(id: 0, frequency: 60, label: "60 Hz"),
-        EqualizerBand(id: 1, frequency: 250, label: "250 Hz"),
-        EqualizerBand(id: 2, frequency: 1000, label: "1 kHz"),
-        EqualizerBand(id: 3, frequency: 4000, label: "4 kHz"),
-        EqualizerBand(id: 4, frequency: 12000, label: "12 kHz")
-    ]
+    private let frequencies = EqualizerPreset.defaultFrequencies
+    private let labels = EqualizerPreset.bandLabels
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 20) {
+                VStack(spacing: 18) {
+                    hiFiAudioCard
                     masterToggleCard
                     presetPicker
                     responseCurveCard
@@ -28,7 +24,7 @@ struct NEqualizerSheet: View {
                 .padding(.vertical, 12)
             }
             .background(ScreenBackground())
-            .navigationTitle("Equalizer")
+            .navigationTitle("Hi-Fi Audio & EQ")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -40,21 +36,100 @@ struct NEqualizerSheet: View {
         }
     }
 
-    // MARK: - Master Toggle
+    // MARK: - Apple-Music-Style Hi-Fi Engine Card
+
+    private var hiFiAudioCard: some View {
+        VStack(spacing: 14) {
+            HStack {
+                Label("Hi-Fi Audio Engine", systemImage: "hifispeaker.fill")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(theme.text)
+                Spacer()
+                Text("48 kHz · Soft Limiter")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.cyan)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.cyan.opacity(0.14), in: Capsule())
+            }
+
+            Toggle(isOn: Binding(
+                get: { player.isSoundCheckEnabled },
+                set: { player.isSoundCheckEnabled = $0 }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Sound Check (Loudness Match)")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(theme.text)
+                    Text("Levels quiet and loud songs seamlessly (-14 dBFS)")
+                        .font(.caption)
+                        .foregroundStyle(theme.text2)
+                }
+            }
+            .tint(.cyan)
+
+            Divider().overlay(theme.hairline)
+
+            Toggle(isOn: Binding(
+                get: { player.isHiFiLimiterEnabled },
+                set: { player.isHiFiLimiterEnabled = $0 }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Studio Soft-Knee Limiter")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(theme.text)
+                    Text("Prevents clipping & bass distortion with automatic headroom")
+                        .font(.caption)
+                        .foregroundStyle(theme.text2)
+                }
+            }
+            .tint(theme.accentColor)
+
+            Divider().overlay(theme.hairline)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Stereo Width")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(theme.text)
+                    Spacer()
+                    Text(String(format: "%.0f%%", player.stereoWidth * 100))
+                        .font(.caption.weight(.bold).monospacedDigit())
+                        .foregroundStyle(theme.accentColor)
+                }
+                Slider(
+                    value: Binding(
+                        get: { Double(player.stereoWidth) },
+                        set: { player.stereoWidth = Float($0) }
+                    ),
+                    in: 1.0...1.35,
+                    step: 0.05
+                )
+                .tint(theme.accentColor)
+                Text("Subtle spaciousness for headphones & car audio (100% = pure original)")
+                    .font(.caption2)
+                    .foregroundStyle(theme.text3)
+            }
+        }
+        .padding(16)
+        .nocturneGlassCard(theme)
+    }
+
+    // MARK: - Master EQ Toggle
 
     private var masterToggleCard: some View {
         HStack {
             Image(systemName: "slider.vertical.3")
                 .font(.system(size: 20, weight: .semibold))
                 .foregroundStyle(player.isEqualizerEnabled ? theme.accentColor : theme.text2)
-                .frame(width: 32, height: 32)
+                .frame(width: 34, height: 34)
                 .background(Circle().fill(player.isEqualizerEnabled ? theme.accentColor.opacity(0.18) : theme.elev))
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("Equalizer")
+                Text("10-Band Equalizer")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(theme.text)
-                Text(player.isEqualizerEnabled ? player.equalizerPreset.rawValue : "Disabled")
+                Text(player.isEqualizerEnabled ? player.equalizerPreset.rawValue : "Pure Flat Bypass")
                     .font(.system(size: 13))
                     .foregroundStyle(theme.text2)
             }
@@ -87,40 +162,33 @@ struct NEqualizerSheet: View {
                     ForEach(EqualizerPreset.allCases, id: \.self) { preset in
                         let isSelected = player.equalizerPreset == preset
                         Button {
+                            if !player.isEqualizerEnabled { player.setEqualizerEnabled(true) }
                             player.setEqualizerPreset(preset)
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         } label: {
                             HStack(spacing: 6) {
-                                if isSelected {
+                                if isSelected && player.isEqualizerEnabled {
                                     Image(systemName: "checkmark")
                                         .font(.system(size: 11, weight: .bold))
                                 }
                                 Text(preset.rawValue)
-                                    .font(.system(size: 14, weight: isSelected ? .semibold : .regular))
+                                    .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
                             }
                             .foregroundStyle(isSelected ? theme.accentText : theme.text)
-                            .padding(.horizontal, 14)
+                            .padding(.horizontal, 13)
                             .padding(.vertical, 8)
-                            .background(
-                                Capsule()
-                                    .fill(isSelected ? theme.accentColor : theme.elev)
-                            )
-                            .overlay(
-                                Capsule()
-                                    .strokeBorder(isSelected ? Color.clear : theme.hairline, lineWidth: 1)
-                            )
+                            .background(Capsule().fill(isSelected ? theme.accentColor : theme.elev))
+                            .overlay(Capsule().strokeBorder(isSelected ? Color.clear : theme.hairline, lineWidth: 1))
                         }
                         .buttonStyle(.plain)
-                        .disabled(!player.isEqualizerEnabled)
                     }
                 }
                 .padding(.horizontal, 4)
             }
         }
-        .opacity(player.isEqualizerEnabled ? 1.0 : 0.45)
     }
 
-    // MARK: - Live Response Curve Graph
+    // MARK: - Live Response Curve
 
     private var responseCurveCard: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -130,9 +198,9 @@ struct NEqualizerSheet: View {
                     .tracking(0.8)
                     .foregroundStyle(theme.text2)
                 Spacer()
-                Text("±12 dB")
+                Text("±12 dB · Auto Headroom")
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(theme.text2.opacity(0.8))
+                    .foregroundStyle(theme.text2.opacity(0.85))
             }
 
             GeometryReader { geo in
@@ -140,9 +208,9 @@ struct NEqualizerSheet: View {
                 let h = geo.size.height
                 let midY = h / 2.0
                 let gains = player.equalizerGains
+                let count = frequencies.count
 
                 ZStack {
-                    // Grid reference lines: +12dB, 0dB, -12dB
                     Path { p in
                         p.move(to: CGPoint(x: 0, y: 0))
                         p.addLine(to: CGPoint(x: w, y: 0))
@@ -154,15 +222,13 @@ struct NEqualizerSheet: View {
                     .stroke(style: StrokeStyle(lineWidth: 0.75, dash: [4, 4]))
                     .foregroundStyle(theme.hairline)
 
-                    // Spline curve through the 5 band gains
-                    let points = (0..<5).map { i -> CGPoint in
-                        let x = w * (CGFloat(i) + 0.5) / 5.0
+                    let points = (0..<count).map { i -> CGPoint in
+                        let x = w * (CGFloat(i) + 0.5) / CGFloat(count)
                         let gain = CGFloat(gains.indices.contains(i) ? gains[i] : 0)
                         let y = midY - (gain / 12.0) * (midY - 8)
                         return CGPoint(x: x, y: y)
                     }
 
-                    // Curve path
                     Path { p in
                         guard !points.isEmpty else { return }
                         p.move(to: CGPoint(x: 0, y: points[0].y))
@@ -177,38 +243,35 @@ struct NEqualizerSheet: View {
                         p.addLine(to: CGPoint(x: w, y: points.last?.y ?? midY))
                     }
                     .stroke(
-                        player.isEqualizerEnabled ? theme.accentColor : theme.text2.opacity(0.5),
+                        player.isEqualizerEnabled ? theme.accentColor : theme.text2.opacity(0.45),
                         style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round)
                     )
 
-                    // Control point dots
                     ForEach(0..<points.count, id: \.self) { i in
                         Circle()
                             .fill(player.isEqualizerEnabled ? theme.accentColor : theme.text2)
-                            .frame(width: 7, height: 7)
+                            .frame(width: 6, height: 6)
                             .position(points[i])
                     }
                 }
             }
-            .frame(height: 90)
+            .frame(height: 86)
             .padding(.top, 4)
         }
         .padding(14)
         .nocturneGlassCard(theme)
-        .opacity(player.isEqualizerEnabled ? 1.0 : 0.45)
+        .opacity(player.isEqualizerEnabled ? 1.0 : 0.5)
     }
 
-    // MARK: - 5-Band Vertical Sliders
+    // MARK: - 10-Band Vertical Sliders
 
     private var slidersCard: some View {
-        VStack(spacing: 12) {
-            HStack(spacing: 0) {
-                ForEach(0..<5, id: \.self) { i in
-                    let band = bands[i]
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 4) {
+                ForEach(0..<frequencies.count, id: \.self) { i in
                     let gain = player.equalizerGains.indices.contains(i) ? player.equalizerGains[i] : 0
-
                     BandSliderColumn(
-                        band: band,
+                        band: EqualizerBand(id: i, frequency: frequencies[i], label: labels[i], gain: gain),
                         gain: gain,
                         accentColor: theme.accentColor,
                         disabled: !player.isEqualizerEnabled,
@@ -216,12 +279,12 @@ struct NEqualizerSheet: View {
                             player.setEqualizerGain(newGain, at: i)
                         }
                     )
-                    .frame(maxWidth: .infinity)
+                    .frame(width: 44)
                 }
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 14)
         }
-        .padding(.vertical, 16)
-        .padding(.horizontal, 8)
         .nocturneGlassCard(theme)
         .opacity(player.isEqualizerEnabled ? 1.0 : 0.45)
     }
@@ -246,10 +309,7 @@ struct NEqualizerSheet: View {
             .padding(.vertical, 14)
             .background(theme.elev)
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(theme.hairline, lineWidth: 1)
-            )
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(theme.hairline, lineWidth: 1))
         }
         .buttonStyle(.plain)
         .disabled(!player.isEqualizerEnabled || player.equalizerPreset == .flat)
@@ -257,65 +317,42 @@ struct NEqualizerSheet: View {
     }
 }
 
-// MARK: - Band Slider Column
+// MARK: - Vertical Band Slider
 
 private struct BandSliderColumn: View {
-    @Environment(\.theme) private var theme
     let band: EqualizerBand
     let gain: Float
     let accentColor: Color
     let disabled: Bool
     let onChanged: (Float) -> Void
 
-    @State private var dragOffset: CGFloat = 0
-    @State private var isDragging: Bool = false
-
-    private let sliderHeight: CGFloat = 140
-
     var body: some View {
         VStack(spacing: 8) {
-            // Decibel readout
-            Text(String(format: "%+.1f dB", gain))
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                .foregroundStyle(abs(gain) > 0.1 ? accentColor : theme.text2)
-                .frame(height: 14)
+            Text(gain > 0 ? String(format: "+%.0f", gain) : String(format: "%.0f", gain))
+                .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                .foregroundStyle(abs(gain) > 0.2 ? accentColor : .secondary)
 
-            // Custom Vertical Slider
             GeometryReader { geo in
                 let h = geo.size.height
-                let midY = h / 2.0
-                let normalized = CGFloat(gain / 12.0) // -1.0 ... +1.0
-                let thumbY = midY - normalized * (midY - 12)
+                let midY = h / 2
+                let thumbY = midY - CGFloat(gain / 12.0) * (midY - 10)
 
                 ZStack {
-                    // Track Background
                     Capsule()
-                        .fill(theme.hairline.opacity(0.8))
-                        .frame(width: 6, height: h)
+                        .fill(Color.secondary.opacity(0.22))
+                        .frame(width: 4, height: h)
 
-                    // Center 0 dB detent tick
-                    Rectangle()
-                        .fill(theme.text2.opacity(0.6))
-                        .frame(width: 14, height: 1.5)
-                        .position(x: geo.size.width / 2, y: midY)
-
-                    // Active Fill from center to thumb
-                    let fillHeight = abs(thumbY - midY)
-                    let fillCenterY = (thumbY + midY) / 2
+                    let barTop = min(midY, thumbY)
+                    let barH = max(2, abs(thumbY - midY))
                     Capsule()
                         .fill(accentColor)
-                        .frame(width: 6, height: fillHeight)
-                        .position(x: geo.size.width / 2, y: fillCenterY)
+                        .frame(width: 4, height: barH)
+                        .position(x: geo.size.width / 2, y: barTop + barH / 2)
 
-                    // Thumb Knob
                     Circle()
                         .fill(Color.white)
-                        .frame(width: 24, height: 24)
-                        .shadow(color: Color.black.opacity(0.25), radius: 4, y: 2)
-                        .overlay(
-                            Circle()
-                                .strokeBorder(accentColor, lineWidth: isDragging ? 2.5 : 1.5)
-                        )
+                        .shadow(color: accentColor.opacity(0.4), radius: 3)
+                        .frame(width: 18, height: 18)
                         .position(x: geo.size.width / 2, y: thumbY)
                 }
                 .contentShape(Rectangle())
@@ -323,27 +360,18 @@ private struct BandSliderColumn: View {
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
                             guard !disabled else { return }
-                            isDragging = true
-                            let locationY = value.location.y
-                            let clampedY = max(12, min(h - 12, locationY))
-                            let fraction = (midY - clampedY) / (midY - 12)
-                            var newGain = Float(fraction * 12.0)
-                            // Snap to 0 dB within deadzone
-                            if abs(newGain) < 0.4 { newGain = 0 }
-                            onChanged(min(12.0, max(-12.0, newGain)))
-                        }
-                        .onEnded { _ in
-                            isDragging = false
+                            let clampedY = max(10, min(h - 10, value.location.y))
+                            let ratio = Float((midY - clampedY) / (midY - 10))
+                            let db = max(-12.0, min(12.0, (ratio * 12.0 * 2).rounded() / 2))
+                            onChanged(db)
                         }
                 )
             }
-            .frame(height: sliderHeight)
+            .frame(height: 150)
 
-            // Frequency Label
             Text(band.label)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(theme.text)
-                .lineLimit(1)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.secondary)
         }
     }
 }
