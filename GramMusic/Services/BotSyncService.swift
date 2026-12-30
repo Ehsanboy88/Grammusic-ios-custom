@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import Observation
 
 extension AudioTrack {
@@ -49,12 +50,16 @@ final class BotSyncService {
     private(set) var isSyncing: Bool = false
     private(set) var isDownloadingAll: Bool = false
     private(set) var downloadAllProgress: String = ""
+    private(set) var isOffline: Bool = false
     private(set) var lastSyncMessage: String?
     private(set) var lastError: String?
 
     @ObservationIgnored private var botToken: String = ""
     @ObservationIgnored private var updateOffset: Int64 = 0
     @ObservationIgnored private var activeDownloads: [String: Task<URL, Error>] = [:]
+    @ObservationIgnored nonisolated(unsafe) private var prefetchTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private let pathMonitor = NWPathMonitor()
+    @ObservationIgnored private let pathQueue = DispatchQueue(label: "grammusic.botsync.network")
 
     private let baseDir: URL
     private let audioDir: URL
@@ -82,12 +87,43 @@ final class BotSyncService {
 
         loadPersistedLibrary()
         scanDownloadedFiles()
+        startNetworkMonitor()
+    }
+
+    deinit {
+        pathMonitor.cancel()
+        prefetchTask?.cancel()
+    }
+
+    private func startNetworkMonitor() {
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let offline = path.status != .satisfied
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let wasOffline = self.isOffline
+                self.isOffline = offline
+                if offline {
+                    self.lastError = nil
+                    let count = self.downloadedTracks.count
+                    self.lastSyncMessage = count > 0
+                        ? "Offline mode · \(count) \(count == 1 ? "track" : "tracks") ready to mix."
+                        : "Offline mode · Connect once and tap Save Offline to listen without internet."
+                } else if wasOffline && self.isConnected {
+                    self.lastSyncMessage = "Back online · Ready to sync & download."
+                }
+            }
+        }
+        pathMonitor.start(queue: pathQueue)
     }
 
     // MARK: - Derived Queries
 
     func trackCount(in channelId: Int64) -> Int {
         tracks.reduce(0) { $0 + ($1.chatId == channelId ? 1 : 0) }
+    }
+
+    func downloadedCount(in channelId: Int64) -> Int {
+        tracks.reduce(0) { $0 + ($1.chatId == channelId && downloadedUniqueIds.contains($1.remoteUniqueId) ? 1 : 0) }
     }
 
     var selectedChannels: [BotChannel] {
@@ -99,17 +135,32 @@ final class BotSyncService {
         return tracks.filter { ids.contains($0.chatId) }
     }
 
+    var downloadedTracks: [AudioTrack] {
+        tracks.filter { downloadedUniqueIds.contains($0.remoteUniqueId) }
+    }
+
+    var selectedDownloadedTracks: [AudioTrack] {
+        selectedTracks.filter { downloadedUniqueIds.contains($0.remoteUniqueId) }
+    }
+
     var selectedDownloadedCount: Int {
         selectedTracks.reduce(0) { $0 + (downloadedUniqueIds.contains($1.remoteUniqueId) ? 1 : 0) }
     }
 
     func isDownloaded(_ track: AudioTrack) -> Bool {
-        downloadedUniqueIds.contains(track.remoteUniqueId)
+        if downloadedUniqueIds.contains(track.remoteUniqueId) { return true }
+        if existingAudioURL(forUniqueId: track.remoteUniqueId) != nil {
+            downloadedUniqueIds.insert(track.remoteUniqueId)
+            return true
+        }
+        return false
     }
 
     func autoplayCandidates(excluding: Set<String>) -> [AudioTrack] {
         let pool = selectedTracks.isEmpty ? tracks : selectedTracks
-        return pool.filter { !excluding.contains($0.remoteUniqueId) }
+        return pool.filter {
+            !excluding.contains($0.remoteUniqueId) && (!isOffline || isDownloaded($0))
+        }
     }
 
     // MARK: - Connect / Disconnect
@@ -162,6 +213,8 @@ final class BotSyncService {
     }
 
     func disconnect() {
+        prefetchTask?.cancel()
+        prefetchTask = nil
         for task in activeDownloads.values { task.cancel() }
         activeDownloads.removeAll()
 
@@ -223,6 +276,14 @@ final class BotSyncService {
 
     func syncUpdates() async {
         guard isConnected, !botToken.isEmpty, !isSyncing else { return }
+        if isOffline {
+            lastError = nil
+            let count = downloadedTracks.count
+            lastSyncMessage = count > 0
+                ? "Offline mode · \(count) \(count == 1 ? "track" : "tracks") saved on this iPhone."
+                : "Offline mode · No tracks saved yet."
+            return
+        }
         isSyncing = true
         lastError = nil
         defer { isSyncing = false }
@@ -369,7 +430,16 @@ final class BotSyncService {
     }
 
     func downloadAllSelected() async {
-        let targets = selectedTracks.filter { !downloadedUniqueIds.contains($0.remoteUniqueId) }
+        await saveOffline(tracks: selectedTracks)
+    }
+
+    func saveOffline(tracks targetList: [AudioTrack]) async {
+        if isOffline {
+            lastError = nil
+            lastSyncMessage = "Offline — reconnect to internet to save remaining tracks."
+            return
+        }
+        let targets = targetList.filter { $0.isBotTrack && !isDownloaded($0) }
         guard !targets.isEmpty, !isDownloadingAll else { return }
         isDownloadingAll = true
         lastError = nil
@@ -377,6 +447,10 @@ final class BotSyncService {
         var failCount = 0
 
         for (index, track) in targets.enumerated() {
+            if isOffline {
+                failCount += (targets.count - index)
+                break
+            }
             downloadAllProgress = "\(index + 1) / \(targets.count)"
             do {
                 _ = try await localFile(for: track)
@@ -392,6 +466,28 @@ final class BotSyncService {
             lastSyncMessage = "Saved \(okCount) tracks offline."
         } else {
             lastSyncMessage = "Saved \(okCount) offline (\(failCount) failed or >20 MB)."
+        }
+    }
+
+    /// Quietly downloads the next few tracks in the active queue while online so
+    /// MIXTRAX keeps blending smoothly if the iPhone drops into offline mode.
+    func schedulePrefetch(for plan: [AudioTrack], limit: Int = 5) {
+        guard isConnected, !isOffline, !isDownloadingAll else { return }
+        let pending = plan
+            .filter { $0.isBotTrack && !isDownloaded($0) }
+            .prefix(limit)
+        guard !pending.isEmpty else { return }
+
+        prefetchTask?.cancel()
+        let queue = Array(pending)
+        prefetchTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            for track in queue {
+                guard !Task.isCancelled, self.isConnected, !self.isOffline else { break }
+                if !self.isDownloaded(track) {
+                    _ = try? await self.localFile(for: track)
+                }
+            }
         }
     }
 

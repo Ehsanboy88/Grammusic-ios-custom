@@ -135,19 +135,19 @@ struct NChannelsConnectView: View {
             HStack(spacing: 14) {
                 ZStack {
                     Circle()
-                        .fill(Color.green.opacity(0.18))
+                        .fill((botSync.isOffline ? Color.orange : Color.green).opacity(0.18))
                         .frame(width: 48, height: 48)
-                    Image(systemName: "paperplane.circle.fill")
+                    Image(systemName: botSync.isOffline ? "wifi.slash" : "paperplane.circle.fill")
                         .font(.system(size: 24, weight: .semibold))
-                        .foregroundStyle(.green)
+                        .foregroundStyle(botSync.isOffline ? .orange : .green)
                 }
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
                         Circle()
-                            .fill(Color.green)
+                            .fill(botSync.isOffline ? Color.orange : Color.green)
                             .frame(width: 8, height: 8)
-                        Text("Bot Connected")
+                        Text(botSync.isOffline ? "Offline · Saved Mix Ready" : "Bot Connected")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(theme.text)
                     }
@@ -196,7 +196,7 @@ struct NChannelsConnectView: View {
                     .background(theme.accentColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .disabled(botSync.isSyncing)
+                .disabled(botSync.isSyncing || botSync.isOffline)
 
                 Button {
                     Task { await botSync.downloadAllSelected() }
@@ -205,6 +205,10 @@ struct NChannelsConnectView: View {
                         if botSync.isDownloadingAll {
                             ProgressView().controlSize(.small)
                             Text(botSync.downloadAllProgress)
+                        } else if botSync.selectedTracks.count > 0 && botSync.selectedDownloadedCount == botSync.selectedTracks.count {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                            Text("All Offline")
                         } else {
                             Image(systemName: "arrow.down.circle")
                             Text("Save Offline")
@@ -217,7 +221,7 @@ struct NChannelsConnectView: View {
                     .background(theme.elev2, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .disabled(botSync.isDownloadingAll || botSync.selectedTracks.isEmpty)
+                .disabled(botSync.isDownloadingAll || botSync.isOffline || botSync.selectedTracks.isEmpty || botSync.selectedDownloadedCount == botSync.selectedTracks.count)
             }
 
             if let msg = botSync.lastSyncMessage {
@@ -270,6 +274,7 @@ struct NChannelsConnectView: View {
         LazyVStack(spacing: 10) {
             ForEach(filteredBotChannels) { channel in
                 let count = botSync.trackCount(in: channel.id)
+                let offlineCount = botSync.downloadedCount(in: channel.id)
                 Button {
                     botSync.toggleChannel(channel.id)
                 } label: {
@@ -295,6 +300,11 @@ struct NChannelsConnectView: View {
                                 Text("· \(count) \(count == 1 ? "track" : "tracks")")
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(theme.accentColor)
+                                if offlineCount > 0 {
+                                    Text("· \(offlineCount) offline")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.green)
+                                }
                             }
                         }
 
@@ -536,7 +546,10 @@ struct NChannelsConnectView: View {
     // MARK: - Bottom Launch Bar
 
     private var launchBar: some View {
-        let hasSelection = botSync.isConnected ? !botSync.selectedTracks.isEmpty : !selectedChats.isEmpty
+        let offlineBotReady = botSync.selectedDownloadedTracks.isEmpty ? botSync.downloadedTracks : botSync.selectedDownloadedTracks
+        let hasSelection = botSync.isConnected
+            ? (botSync.isOffline ? !offlineBotReady.isEmpty : !botSync.selectedTracks.isEmpty)
+            : !selectedChats.isEmpty
         return VStack(spacing: 8) {
             if let loadError {
                 Text(loadError)
@@ -564,13 +577,21 @@ struct NChannelsConnectView: View {
                             .font(.headline)
                             .lineLimit(1)
                     } else if botSync.isConnected {
-                        Image(systemName: "waveform.circle.fill")
+                        Image(systemName: botSync.isOffline ? "arrow.down.circle.fill" : "waveform.circle.fill")
                             .font(.system(size: 20, weight: .bold))
-                        Text(botSync.selectedTracks.isEmpty
-                             ? "Sync & Select Songs"
-                             : "Start MIXTRAX · \(botSync.selectedTracks.count) \(botSync.selectedTracks.count == 1 ? "Track" : "Tracks")")
-                            .font(.headline)
-                            .lineLimit(1)
+                        if botSync.isOffline {
+                            Text(offlineBotReady.isEmpty
+                                 ? "No Offline Tracks Saved Yet"
+                                 : "Start Offline MIXTRAX · \(offlineBotReady.count) Ready")
+                                .font(.headline)
+                                .lineLimit(1)
+                        } else {
+                            Text(botSync.selectedTracks.isEmpty
+                                 ? "Sync & Select Songs"
+                                 : "Start MIXTRAX · \(botSync.selectedTracks.count) \(botSync.selectedTracks.count == 1 ? "Track" : "Tracks")")
+                                .font(.headline)
+                                .lineLimit(1)
+                        }
                     } else {
                         Image(systemName: "waveform.circle.fill")
                             .font(.system(size: 20, weight: .bold))
@@ -615,6 +636,20 @@ struct NChannelsConnectView: View {
 
     @MainActor
     private func startMixtraxFromBot() {
+        if botSync.isOffline {
+            let offlinePool = botSync.selectedDownloadedTracks.isEmpty
+                ? botSync.downloadedTracks
+                : botSync.selectedDownloadedTracks
+            guard !offlinePool.isEmpty else {
+                loadError = "No tracks are saved offline yet. Connect once and tap Save Offline first."
+                return
+            }
+            loadError = nil
+            player.startMixtrax(tracks: offlinePool, context: "Offline MIXTRAX", shuffle: player.isShuffle)
+            onStartMixtrax()
+            return
+        }
+
         let targets = botSync.selectedTracks
         guard !targets.isEmpty else {
             loadError = "Select at least one channel with tracks first."
@@ -625,6 +660,7 @@ struct NChannelsConnectView: View {
             ? botSync.selectedChannels[0].title
             : "MIXTRAX · \(botSync.selectedChannels.count) Sources"
         player.startMixtrax(tracks: targets, context: context, shuffle: player.isShuffle)
+        botSync.schedulePrefetch(for: targets, limit: 8)
         onStartMixtrax()
     }
 

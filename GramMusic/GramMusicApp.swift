@@ -83,6 +83,10 @@ struct GramMusicApp: App {
         // the service schedules it. Fires on every load and queue edit, before the listen
         // threshold, so downloads re-aim the moment the queue moves.
         engine.onDownloadPlanChanged = { plan in
+            let botOnly = plan.filter(\.isBotTrack)
+            if !botOnly.isEmpty {
+                botSyncService.schedulePrefetch(for: botOnly)
+            }
             let tdlibOnly = plan.filter { !$0.isBotTrack }
             if !tdlibOnly.isEmpty {
                 telegramService.planPlaybackDownloads(tdlibOnly)
@@ -93,14 +97,16 @@ struct GramMusicApp: App {
         // `isAvailableOffline`, not `isDownloaded`: a cached track is a real file on disk and plays
         // with no network, so the player must not hop over it offline.
         engine.isUnavailableOffline = { track in
-            if track.isBotTrack { return false }
+            if track.isBotTrack {
+                return botSyncService.isOffline && !botSyncService.isDownloaded(track)
+            }
             return telegramService.isHidden(track) || (telegramService.isOffline && !telegramService.isAvailableOffline(track))
         }
         engine.unavailableQueueNotice = { tracks in
             if !tracks.isEmpty && tracks.allSatisfy(telegramService.isHidden) {
                 return String(localized: "These songs are hidden. Unhide them to play again.")
             }
-            return String(localized: "Not downloaded — connect to the internet to play these.")
+            return String(localized: "Not saved offline yet — connect once and tap Save Offline to use MIXTRAX without internet.")
         }
         telegramService.onTracksHidden = { [weak engine] ids in engine?.removeHiddenTracks(ids) }
         // Keep playing when the queue runs out rather than falling silent — related music online,

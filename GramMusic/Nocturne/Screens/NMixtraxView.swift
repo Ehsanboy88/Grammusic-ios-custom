@@ -6,8 +6,23 @@ import SwiftUI
 struct NMixtraxView: View {
     @Environment(\.theme) private var theme
     @Environment(PlayerEngine.self) private var player
+    @Environment(BotSyncService.self) private var botSync
+    @Environment(TelegramService.self) private var telegram
 
     var onOpenChannels: () -> Void = {}
+
+    private var isDeviceOffline: Bool {
+        botSync.isConnected ? botSync.isOffline : telegram.isOfflineStable
+    }
+
+    private func isTrackSavedOffline(_ track: AudioTrack) -> Bool {
+        if track.isBotTrack { return botSync.isDownloaded(track) }
+        return telegram.isAvailableOffline(track)
+    }
+
+    private var pendingBotQueueTracks: [AudioTrack] {
+        player.entries.map(\.track).filter { $0.isBotTrack && !botSync.isDownloaded($0) }
+    }
 
     private let fadeChoices: [Double] = [4, 8, 12, 16]
 
@@ -96,6 +111,7 @@ struct NMixtraxView: View {
     private var statusDotColor: Color {
         if !player.isMixtraxEnabled { return theme.text3 }
         if player.isMixtraxCrossfading { return .cyan }
+        if isDeviceOffline { return .orange }
         return .green
     }
 
@@ -105,7 +121,10 @@ struct NMixtraxView: View {
             return "CROSSFADING \(Int(player.mixtraxProgress * 100))%"
         }
         if let secs = player.mixtraxSecondsToMix, player.current != nil {
-            return "NEXT MIX IN \(formatTime(secs))"
+            return (isDeviceOffline ? "OFFLINE · MIX IN " : "NEXT MIX IN ") + formatTime(secs)
+        }
+        if isDeviceOffline {
+            return "OFFLINE READY"
         }
         return "NON-STOP READY"
     }
@@ -381,9 +400,30 @@ struct NMixtraxView: View {
                     .font(.headline)
                     .foregroundStyle(theme.text)
                 Spacer()
-                Text("\(player.entries.count) tracks")
-                    .font(.caption)
-                    .foregroundStyle(theme.text2)
+                if botSync.isConnected && !botSync.isOffline && !pendingBotQueueTracks.isEmpty {
+                    Button {
+                        Task { await botSync.saveOffline(tracks: pendingBotQueueTracks) }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if botSync.isDownloadingAll {
+                                ProgressView().controlSize(.mini)
+                                Text(botSync.downloadAllProgress)
+                            } else {
+                                Image(systemName: "arrow.down.circle")
+                                Text("Save \(pendingBotQueueTracks.count) Offline")
+                            }
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.cyan)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(botSync.isDownloadingAll)
+                } else {
+                    let offlineReady = player.entries.filter { isTrackSavedOffline($0.track) }.count
+                    Text("\(offlineReady)/\(player.entries.count) offline")
+                        .font(.caption)
+                        .foregroundStyle(offlineReady == player.entries.count && offlineReady > 0 ? .green : theme.text2)
+                }
             }
 
             LazyVStack(spacing: 8) {
@@ -409,6 +449,17 @@ struct NMixtraxView: View {
                                 Image(systemName: "waveform")
                                     .font(.subheadline.weight(.bold))
                                     .foregroundStyle(.cyan)
+                            } else if isTrackSavedOffline(entry.track) {
+                                Image(systemName: "arrow.down.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.green)
+                                Text(formatTime(Double(entry.track.duration)))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(theme.text3)
+                            } else if isDeviceOffline {
+                                Image(systemName: "wifi.slash")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
                             } else {
                                 Text(formatTime(Double(entry.track.duration)))
                                     .font(.caption.monospacedDigit())
@@ -429,13 +480,28 @@ struct NMixtraxView: View {
 
     private var emptyDeckCard: some View {
         VStack(spacing: 12) {
-            Text("No mix loaded yet")
+            Text(isDeviceOffline ? "Offline MIXTRAX" : "No mix loaded yet")
                 .font(.headline)
                 .foregroundStyle(theme.text)
-            Text("Choose one or more Telegram channels on the Channels tab and hit Start MIXTRAX.")
+            Text(isDeviceOffline
+                 ? "Start a seamless non-stop mix using songs already downloaded on this iPhone."
+                 : "Choose one or more Telegram channels on the Channels tab and hit Start MIXTRAX.")
                 .font(.footnote)
                 .foregroundStyle(theme.text2)
                 .multilineTextAlignment(.center)
+            if botSync.isConnected && !botSync.downloadedTracks.isEmpty {
+                Button {
+                    player.startMixtrax(tracks: botSync.downloadedTracks, context: "Offline MIXTRAX", shuffle: player.isShuffle)
+                } label: {
+                    Label("Play \(botSync.downloadedTracks.count) Offline Tracks", systemImage: "arrow.down.circle.fill")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 22)
+                        .padding(.vertical, 11)
+                        .background(Color.green, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
             Button {
                 onOpenChannels()
             } label: {
