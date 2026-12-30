@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 /// Screen 1 (after Telegram login): Telegram connection status + multi-channel picker
@@ -128,15 +129,13 @@ struct NChannelsConnectView: View {
             } message: {
                 Text("This removes the bot token and locally downloaded bot tracks from this iPhone.")
             }
-            .fileImporter(
-                isPresented: $showFileImporter,
-                allowedContentTypes: [.audio, .mp3, .mpeg4Audio, .wav, .aiff],
-                allowsMultipleSelection: true
-            ) { result in
-                if case .success(let urls) = result {
-                    Task { await botSync.importLocalFiles(urls: urls) }
+            .background(
+                NLocalAudioPickerBridge(isPresented: $showFileImporter) { urls in
+                    Task { @MainActor in
+                        await botSync.importLocalFiles(urls: urls)
+                    }
                 }
-            }
+            )
         }
     }
 
@@ -244,14 +243,23 @@ struct NChannelsConnectView: View {
                 Button {
                     showFileImporter = true
                 } label: {
-                    Label("Import Files", systemImage: "folder.badge.plus")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(theme.text)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(theme.elev2, in: Capsule())
+                    HStack(spacing: 6) {
+                        if botSync.isImporting {
+                            ProgressView().controlSize(.mini)
+                            Text("Importing…")
+                        } else {
+                            Image(systemName: "folder.badge.plus")
+                            Text("Import Files")
+                        }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(theme.text)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(theme.elev2, in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .disabled(botSync.isImporting)
 
                 if botSync.duplicateTrackCount > 0 {
                     Button {
@@ -772,5 +780,62 @@ struct NChannelsConnectView: View {
         let context = targets.count == 1 ? targets[0].title : "MIXTRAX · \(targets.count) Channels"
         player.startMixtrax(tracks: collected, context: context, shuffle: player.isShuffle)
         onStartMixtrax()
+    }
+}
+
+/// Reliable UIKit document picker using `asCopy: true` so iOS immediately copies picked
+/// MP3/M4A/FLAC/WAV files from Files / iCloud / Telegram into app sandbox temp storage
+/// and dismisses the picker cleanly without getting stuck inside the Files sheet.
+private struct NLocalAudioPickerBridge: UIViewControllerRepresentable {
+    @Binding var isPresented: Bool
+    let onPick: ([URL]) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIViewController(context: Context) -> UIViewController {
+        UIViewController()
+    }
+
+    func updateUIViewController(_ uiViewController: UIViewController, context: Context) {
+        guard isPresented else {
+            context.coordinator.didPresent = false
+            return
+        }
+        guard !context.coordinator.didPresent, uiViewController.presentedViewController == nil else { return }
+        context.coordinator.didPresent = true
+
+        var types: [UTType] = [.audio, .mp3, .mpeg4Audio, .wav, .aiff]
+        if let flac = UTType(filenameExtension: "flac") { types.append(flac) }
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
+        picker.allowsMultipleSelection = true
+        picker.shouldShowFileExtensions = true
+        picker.delegate = context.coordinator
+        uiViewController.present(picker, animated: true)
+    }
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        var parent: NLocalAudioPickerBridge
+        var didPresent = false
+
+        init(parent: NLocalAudioPickerBridge) {
+            self.parent = parent
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            didPresent = false
+            parent.isPresented = false
+            controller.dismiss(animated: true)
+            if !urls.isEmpty {
+                parent.onPick(urls)
+            }
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            didPresent = false
+            parent.isPresented = false
+            controller.dismiss(animated: true)
+        }
     }
 }

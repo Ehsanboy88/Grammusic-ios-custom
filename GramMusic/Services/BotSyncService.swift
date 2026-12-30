@@ -58,6 +58,7 @@ final class BotSyncService {
     }
 
     private(set) var isSyncing: Bool = false
+    private(set) var isImporting: Bool = false
     private(set) var isDownloadingAll: Bool = false
     private(set) var downloadAllProgress: String = ""
     private(set) var isOffline: Bool = false
@@ -251,6 +252,14 @@ final class BotSyncService {
     /// Bypasses Telegram's 20 MB Bot API limit and stays 100% offline forever.
     func importLocalFiles(urls: [URL]) async {
         guard !urls.isEmpty else { return }
+        isImporting = true
+        lastError = nil
+        lastSyncMessage = "Importing \(urls.count) \(urls.count == 1 ? "file" : "files")…"
+        defer { isImporting = false }
+
+        try? FileManager.default.createDirectory(at: audioDir, withIntermediateDirectories: true)
+
+        let allowedExts = Set(["mp3", "m4a", "flac", "wav", "aac", "alac", "aiff", "ogg", "m4b", "caf"])
         let localChannel = BotChannel(
             id: Self.localChannelId,
             title: "On This iPhone",
@@ -259,6 +268,10 @@ final class BotSyncService {
             isSelected: true
         )
         var importedCount = 0
+        var dupCount = 0
+        var failCount = 0
+        var nonAudioCount = 0
+        var lastFailReason: String?
         var existingIds = Set(tracks.map(\.remoteUniqueId))
 
         for url in urls {
@@ -268,20 +281,34 @@ final class BotSyncService {
             }
 
             let extRaw = url.pathExtension.lowercased()
-            let ext = ["mp3", "m4a", "flac", "wav", "aac", "alac", "aiff", "ogg"].contains(extRaw) ? extRaw : "mp3"
+            guard allowedExts.contains(extRaw) else {
+                nonAudioCount += 1
+                continue
+            }
+
             let rawName = url.deletingPathExtension().lastPathComponent
             let cleanName = rawName.replacingOccurrences(of: "_", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
             let fileSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
             let uid = "bot:local:\(Self.stableHash("\(rawName)|\(fileSize)"))"
-            if existingIds.contains(uid) { continue }
+            if existingIds.contains(uid) {
+                dupCount += 1
+                continue
+            }
 
-            let dest = audioDir.appendingPathComponent("\(Self.safeFileKey(uid)).\(ext)")
+            let dest = audioDir.appendingPathComponent("\(Self.safeFileKey(uid)).\(extRaw)")
             do {
                 if FileManager.default.fileExists(atPath: dest.path) {
                     try FileManager.default.removeItem(at: dest)
                 }
-                try FileManager.default.copyItem(at: url, to: dest)
+                do {
+                    try FileManager.default.copyItem(at: url, to: dest)
+                } catch {
+                    let rawData = try Data(contentsOf: url)
+                    try rawData.write(to: dest, options: .atomic)
+                }
             } catch {
+                failCount += 1
+                lastFailReason = error.localizedDescription
                 continue
             }
 
@@ -320,7 +347,7 @@ final class BotSyncService {
                 duration: durationSeconds,
                 date: Int(Date().timeIntervalSince1970),
                 fileName: url.lastPathComponent,
-                mimeType: "audio/\(ext == "mp3" ? "mpeg" : ext)",
+                mimeType: "audio/\(extRaw == "mp3" ? "mpeg" : extRaw)",
                 artworkData: artwork
             )
 
@@ -335,9 +362,17 @@ final class BotSyncService {
             tracks.sort { ($0.date ?? 0) > ($1.date ?? 0) }
             persistLibrary()
             recomputeStorageBytes()
-            lastSyncMessage = "Imported \(importedCount) local \(importedCount == 1 ? "track" : "tracks") · ready offline."
+            if failCount > 0 || nonAudioCount > 0 {
+                lastSyncMessage = "Imported \(importedCount) \(importedCount == 1 ? "track" : "tracks") offline (\(failCount + nonAudioCount) skipped)."
+            } else {
+                lastSyncMessage = "Imported \(importedCount) local \(importedCount == 1 ? "track" : "tracks") · ready offline."
+            }
+        } else if dupCount > 0 && failCount == 0 {
+            lastSyncMessage = "\(dupCount) selected \(dupCount == 1 ? "file was" : "files were") already imported."
+        } else if nonAudioCount > 0 && failCount == 0 {
+            lastError = "Selected file is not a supported audio format (MP3, M4A, FLAC, WAV, AAC)."
         } else {
-            lastSyncMessage = "No new audio files imported (duplicates or unreadable files skipped)."
+            lastError = lastFailReason ?? "Could not import the selected audio file(s)."
         }
     }
 
@@ -411,6 +446,7 @@ final class BotSyncService {
         channels = []
         tracks = []
         downloadedUniqueIds = []
+        offlineStorageBytes = 0
         lastSyncMessage = nil
         lastError = nil
 
@@ -455,6 +491,7 @@ final class BotSyncService {
             downloadedUniqueIds.remove(uid)
         }
         persistLibrary()
+        recomputeStorageBytes()
     }
 
     // MARK: - Sync Channel Posts & Forwarded Audio
@@ -563,6 +600,9 @@ final class BotSyncService {
         if let cached = existingAudioURL(forUniqueId: track.remoteUniqueId) {
             downloadedUniqueIds.insert(track.remoteUniqueId)
             return cached
+        }
+        if track.remoteUniqueId.hasPrefix("bot:local:") {
+            throw BotSyncError(message: "This local file was removed from the iPhone. Import it again.")
         }
         if let inflight = activeDownloads[track.remoteUniqueId] {
             return try await inflight.value
